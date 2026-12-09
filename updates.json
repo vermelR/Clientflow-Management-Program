@@ -1,6 +1,18 @@
 {
   "updates": [
     {
+      "title": "Fixed: work that never reached the cloud",
+      "date": "2026-12-09",
+      "notes": [
+        "A change saved while the app was still connecting — the first second or two after it opens — was dropped and never sent. On the next load the cloud copy replaced what was on the device, so anything that had not gone up was lost from both.",
+        "The same happened whenever a save failed: the error showed, but the change was never retried, and the next load cleared it away.",
+        "Nothing is dropped now. A change that cannot go up is remembered, survives a reload, and is sent as soon as the connection is back or you touch anything else.",
+        "The cloud copy can no longer replace what is on your device while anything is still owed to it — the two are merged instead, so a stale copy cannot delete work it never received.",
+        "The sidebar says “Saving…” until everything is really up, instead of saying Synced when it isn't.",
+        "Before the cloud copy ever replaces local data, a copy of what was there is kept aside, so an overwrite is recoverable rather than final."
+      ]
+    },
+    {
       "title": "Copy the wedding planner on the money",
       "date": "2026-10-16",
       "notes": [

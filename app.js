@@ -6275,6 +6275,9 @@ const firebaseConfig = {
   const DEVICE_KEY = "djclientflow.deviceId";
   const LINKED_KEY = "djclientflow.linkedUid";
   const PRELINK_BACKUP_KEY = BASE_KEY + ".prelink-backup";
+  // Where a copy is kept when the cloud copy is about to replace what
+  // is on this device, so an overwrite is never the end of the story.
+  const RESCUE_KEY = BASE_KEY + ".rescue";
   const CLOUD_DOC_LIMIT = 900000; // Firestore caps a document at 1 MB.
 
   let deviceId = localStorage.getItem(DEVICE_KEY);
@@ -6329,6 +6332,11 @@ const firebaseConfig = {
   }
 
   function cloudLabel() {
+    // While anything is still owed to the cloud, say so rather than
+    // claiming to be synced.
+    if (cloud.user && hasUnpushedWork() && cloud.status !== "error") {
+      return navigator.onLine ? "☁️ Saving…" : "☁️ Offline — not saved yet";
+    }
     switch (cloud.status) {
       case "live": return navigator.onLine ? "☁️ Synced" : "☁️ Offline — will sync";
       case "connecting": return "☁️ Connecting…";
@@ -6698,6 +6706,7 @@ const firebaseConfig = {
         first = false;
         reconcileFirstSync(user, data);
         setCloudStatus("live");
+        flushCloudPush();     // anything typed while this was connecting
         // Catch up any live client links that changed while this device
         // was offline, or that another device couldn't publish.
         queueSharePush();
@@ -6723,13 +6732,17 @@ const firebaseConfig = {
     const hasData = s => s && (s.clients.length || s.events.length || s.invoices.length);
     const alreadyLinked = localStorage.getItem(LINKED_KEY) === user.uid;
 
-    if (remote && (!hasData(state) || alreadyLinked)) {
+    // The cloud copy is only truth when it already has whatever this
+    // device has. Anything typed before this first snapshot arrived —
+    // the app is usable for that whole stretch — has not been pushed
+    // yet, and is merged rather than thrown away.
+    if (remote && (!hasData(state) || (alreadyLinked && !hasUnpushedWork()))) {
       applyRemote(remote);                   // the account's cloud copy is truth
     } else if (remote) {
       // This device had its own records: keep both, never drop anything.
       try { localStorage.setItem(PRELINK_BACKUP_KEY, JSON.stringify(state)); } catch { /* quota */ }
       const added = mergeRemoteIntoLocal(remote);
-      pushCloud(true);
+      flushCloudPush();
       toast(added
         ? `Merged with your account — ${added} record${added === 1 ? "" : "s"} added ☁️`
         : "Merged with your account ☁️");
@@ -6785,7 +6798,17 @@ const firebaseConfig = {
     };
   }
 
+  /* Replacing local state with the cloud copy is only safe when the
+     cloud has everything this device has. If anything here never made
+     it up, the two are merged instead — a stale cloud copy must never
+     be able to delete work that was only ever saved on this device. */
   function applyRemote(data) {
+    if (hasUnpushedWork() && hasRecords(state)) {
+      mergeRemoteIntoLocal(data);
+      flushCloudPush();
+      return;
+    }
+    stashRescueCopy("replaced by the cloud copy");
     cloud.applyingRemote = true;
     try {
       state = remoteToState(data);
@@ -6797,6 +6820,23 @@ const firebaseConfig = {
     cloud.lastSyncedAt = Date.now();
     // A contract sent from another device needs watching from this one too.
     watchContracts();
+  }
+
+  function hasRecords(s) {
+    return !!(s && ((s.clients || []).length || (s.events || []).length
+      || (s.invoices || []).length || (s.contracts || []).length));
+  }
+
+  /* A copy of what was on this device immediately before it was
+     replaced. Nothing reads it automatically — it exists so that a bad
+     overwrite is recoverable rather than final. */
+  function stashRescueCopy(reason) {
+    if (!hasRecords(state)) return;
+    try {
+      localStorage.setItem(RESCUE_KEY, JSON.stringify({
+        at: new Date().toISOString(), reason, uid: activeUid, state,
+      }));
+    } catch { /* quota — the live copy matters more */ }
   }
 
   // Union by id — the cloud copy wins a tie, local-only records are kept.
@@ -6816,14 +6856,53 @@ const firebaseConfig = {
     return added;
   }
 
+  /* Every local change bumps `pushSeq`; a push that lands records the
+     sequence it carried in `pushedSeq`. Anything above that line is
+     work the cloud has never seen, and is what stops the cloud copy
+     being allowed to overwrite this device. */
+  let pushSeq = 0;
+  let pushedSeq = 0;
+  let pushRetry = null;
+
+  /* The counters live in memory, so on their own they forget everything
+     the moment the page reloads — which is exactly when the cloud copy
+     gets to decide what survives. A marker alongside the account's data
+     carries the fact across, so work that never went up is still known
+     to be owed on the next load. */
+  function unpushedKey() { return storageKey() + ".unpushed"; }
+  function markUnpushed() { try { localStorage.setItem(unpushedKey(), "1"); } catch { /* quota */ } }
+  function clearUnpushed() { try { localStorage.removeItem(unpushedKey()); } catch { /* ignore */ } }
+
+  function hasUnpushedWork() {
+    if (pushSeq > pushedSeq) return true;
+    try { return localStorage.getItem(unpushedKey()) === "1"; } catch { return false; }
+  }
+
   function queueCloudPush() {
-    if (cloud.status !== "live" || cloud.applyingRemote || !cloud.docRef) return;
+    if (cloud.applyingRemote) return;        // our own echo, not a change
+    pushSeq++;
+    markUnpushed();
+    refreshCloudUi();
+    // The work is remembered either way and goes up the moment it can;
+    // it used to be dropped here and never sent. While connecting, the
+    // first snapshot flushes it. After a failure, trying again as soon
+    // as there is something new beats waiting out the retry timer.
+    if (!cloud.docRef) return;
+    if (cloud.status !== "live" && cloud.status !== "error") return;
     clearTimeout(cloud.pushTimer);
     cloud.pushTimer = setTimeout(() => pushCloud(), 900);
   }
 
+  // Called whenever the connection comes good again.
+  function flushCloudPush() {
+    if (!cloud.docRef || !hasUnpushedWork() || cloud.applyingRemote) return;
+    clearTimeout(cloud.pushTimer);
+    pushCloud(true);
+  }
+
   async function pushCloud(silent = false) {
     if (!cloud.docRef || !cloud.fs) return;
+    const carrying = pushSeq;
     const settings = { ...state.settings };
     LOCAL_ONLY_SETTINGS.forEach(k => delete settings[k]);
     const payload = {
@@ -6839,17 +6918,28 @@ const firebaseConfig = {
     }
     try {
       await cloud.fs.setDoc(cloud.docRef, payload);
+      pushedSeq = Math.max(pushedSeq, carrying);
+      if (pushSeq <= pushedSeq) clearUnpushed();
       cloud.lastSyncedAt = Date.now();
+      clearTimeout(pushRetry);
+      pushRetry = null;
       setCloudStatus("live");
     } catch (e) {
       console.error("Cloud push failed", e);
-      // Firestore retries queued writes itself once back online.
+      // The work stays above the line, so it goes up on the next try
+      // rather than being forgotten.
       setCloudStatus(navigator.onLine ? "error" : "live",
         navigator.onLine ? (e?.message || "Could not save to the cloud") : "");
+      clearTimeout(pushRetry);
+      pushRetry = setTimeout(() => { pushRetry = null; flushCloudPush(); }, 15000);
     }
   }
 
-  window.addEventListener("online", () => { if (cloud.status !== "off") refreshCloudUi(); });
+  window.addEventListener("online", () => {
+    if (cloud.status === "off") return;
+    refreshCloudUi();
+    flushCloudPush();
+  });
   window.addEventListener("offline", refreshCloudUi);
 
   /* ---------------- Init ---------------- */
