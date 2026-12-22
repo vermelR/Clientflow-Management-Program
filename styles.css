@@ -1296,3 +1296,14 @@ tr.row-hotel td.hotel-label { font-weight: 700; color: #e85d26; font-size: 13px;
   border: 1px dashed var(--border); border-radius: 8px;
   background: var(--bg); color: var(--text);
 }
+
+/* ---------- API keys ---------- */
+tr.key-dead td { opacity: 0.55; }
+#apiKeyValue, #apiBaseUrl {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; background: var(--bg);
+}
+.notes-box code {
+  display: block; font-size: 11.5px; line-height: 1.7; margin-top: 6px;
+  word-break: break-all; background: none; padding: 0;
+}

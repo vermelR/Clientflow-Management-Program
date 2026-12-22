@@ -1,6 +1,17 @@
 {
   "updates": [
     {
+      "title": "An API for connecting an agent",
+      "date": "2026-12-22",
+      "notes": [
+        "ClientFlow now has an HTTP API, so an agent or another service can read and write the same account you see here — clients, gigs, invoices, payments and costs.",
+        "Create a key under Settings → API access. A key is read-and-write or read-only, and is shown once: only a fingerprint is stored, so it can never be read back. Revoke it any time.",
+        "Changes made through the API appear in the app within seconds, and every write runs in a transaction, so an agent can never land on top of what the app is saving.",
+        "The whole interface is written down in openapi.yaml — point an agent at that file and it can work the rest out for itself.",
+        "It runs as a Firebase Cloud Function and needs the Blaze plan; see the README for the four deploy steps. Sending email stays in the app, where your Google sign-in lives."
+      ]
+    },
+    {
       "title": "Fixed: work that never reached the cloud",
       "date": "2026-12-09",
       "notes": [

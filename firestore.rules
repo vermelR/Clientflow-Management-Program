@@ -74,6 +74,23 @@ service cloud.firestore {
       allow update: if (ownsExisting() && ownsIncoming()) || isClientSigning();
     }
 
+    // --- API keys ------------------------------------------------------
+    // The key itself is never here: the document id is its SHA-256, and
+    // the fields only say whose it is and what it may do. The deployed
+    // API reads these through the Admin SDK, which these rules do not
+    // apply to; what follows is only about what the app may do, which
+    // is manage its own owner's keys and nothing else.
+
+    match /apiKeys/{keyHash} {
+      allow read, list: if ownsExisting();
+      allow create: if ownsIncoming()
+                    && request.resource.data.scopes is list
+                    && request.resource.data.name is string
+                    && request.resource.data.name.size() <= 60;
+      allow update: if ownsExisting() && ownsIncoming();
+      allow delete: if ownsExisting();
+    }
+
     // Anything else is denied.
     match /{document=**} {
       allow read, write: if false;

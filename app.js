@@ -64,6 +64,7 @@
       nextContractNumber: 1,
       contractTemplate: defaultContractTemplate(),
       signature: null,          // the DJ's saved signature, reused on every contract
+      apiBaseUrl: "",           // where the deployed API answers, for the examples
     };
   }
 
@@ -3103,6 +3104,8 @@
         </div>
       </div>
 
+      <div class="card card-pad" style="max-width:720px;margin-top:20px" id="apiCard"></div>
+
       <div class="card card-pad" style="max-width:720px;margin-top:20px" id="updatesCard"></div>
 
       <div class="card card-pad" style="max-width:720px;margin-top:20px" id="cloudCard"></div>
@@ -3230,6 +3233,7 @@
 
     renderCloudCard();
     renderUpdatesCard();
+    renderApiCard();
 
     const settingsForm = $("#settingsForm", root);
 
@@ -3249,6 +3253,8 @@
       if (cidEl) state.settings.googleClientId = cidEl.value.trim();
       const calEl = $("#calendlyUrl", root);
       if (calEl) state.settings.calendlyUrl = calEl.value.trim();
+      const apiEl = $("#apiBaseUrl", root);
+      if (apiEl) state.settings.apiBaseUrl = apiEl.value.trim();
       save();
     }
     commitSettingsRef = commitSettings;   // so other cards can flush first
@@ -5723,6 +5729,251 @@ const firebaseConfig = {
       .sort((a, b) => (b.issueDate || "").localeCompare(a.issueDate || ""))
       .map(i => `<option value="${i.id}" ${i.id === selectedId ? "selected" : ""}>${escapeHtml(i.number)} — ${escapeHtml(clientName(i.clientId))} (${money(invTotal(i))})</option>`)
       .join("");
+  }
+
+  /* ================= API KEYS =================
+     A key lets something else — an agent, a script, another service —
+     read and write this account through the deployed API. Only the
+     SHA-256 of a key is ever stored, so the list below can show which
+     keys exist and when they were last used without anyone, including
+     this app, being able to recover one. The key itself is shown once
+     and never again. */
+
+  const API_KEYS = "apiKeys";
+
+  function apiKeysReady() { return !!(cloud.user && cloud.db && cloud.fs); }
+
+  // Secure-context only, which GitHub Pages is and file:// is not.
+  function canMintKeys() {
+    return apiKeysReady() && !!(window.crypto && crypto.subtle && crypto.getRandomValues);
+  }
+
+  function mintKeyValue() {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    const raw = btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return `djcf_${raw}`;
+  }
+
+  async function hashKeyValue(value) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function listApiKeys() {
+    if (!apiKeysReady()) return [];
+    const { collection, query, where, getDocs } = cloud.fs;
+    const snap = await getDocs(query(collection(cloud.db, API_KEYS), where("uid", "==", cloud.user.uid)));
+    const keys = [];
+    snap.forEach(d => keys.push({ hash: d.id, ...d.data() }));
+    return keys.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  }
+
+  async function createApiKey(name, scopes) {
+    const value = mintKeyValue();
+    const hash = await hashKeyValue(value);
+    await cloud.fs.setDoc(cloud.fs.doc(cloud.db, API_KEYS, hash), {
+      uid: cloud.user.uid,
+      name: (name || "Untitled key").trim().slice(0, 60),
+      scopes,
+      createdAt: new Date().toISOString(),
+      revokedAt: "",
+      lastUsedAt: null,
+    });
+    return value;
+  }
+
+  async function revokeApiKey(hash) {
+    await cloud.fs.setDoc(cloud.fs.doc(cloud.db, API_KEYS, hash),
+      { revokedAt: new Date().toISOString() }, { merge: true });
+  }
+
+  async function deleteApiKey(hash) {
+    await cloud.fs.deleteDoc(cloud.fs.doc(cloud.db, API_KEYS, hash));
+  }
+
+  function fmtStampShort(value) {
+    if (!value) return "never";
+    const d = value && value.toDate ? value.toDate() : new Date(value);
+    if (isNaN(d)) return "never";
+    return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  }
+
+  async function renderApiCard() {
+    const card = document.getElementById("apiCard");
+    if (!card) return;
+
+    if (!apiKeysReady()) {
+      card.innerHTML = `
+        <div class="card-title">🔌 API access</div>
+        <p class="settings-note">
+          Sign in and the keys for connecting an agent or another service to this account appear here.
+        </p>`;
+      return;
+    }
+
+    let keys = [];
+    let failed = "";
+    try { keys = await listApiKeys(); }
+    catch (e) { console.warn("Could not list API keys", e); failed = e.message || "Could not load your keys"; }
+    if (!document.getElementById("apiCard")) return;   // navigated away
+
+    const base = (state.settings.apiBaseUrl || "").trim();
+    const live = keys.filter(k => !k.revokedAt).length;
+
+    card.innerHTML = `
+      <div class="card-title">🔌 API access</div>
+      <p class="settings-note">
+        A key lets an agent or another service read and write this account through your deployed API —
+        the same clients, gigs and invoices you see here. Only a fingerprint of each key is stored, so a
+        key is shown once when you create it and can never be read back.
+      </p>
+
+      ${failed ? `<div class="gmail-hint">⚠️ ${escapeHtml(failed)} — the Firestore rules may not be published yet.</div>` : ""}
+
+      <div class="form-grid">
+        <div class="field full"><label>Your API address
+          <span class="field-hint">— printed by <code>firebase deploy</code>; used for the examples below</span></label>
+          <input id="apiBaseUrl" value="${escapeHtml(base)}" placeholder="https://api-abc123-uc.a.run.app">
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;align-items:center">
+        <button class="btn" id="saveApiBase">Save address</button>
+        <button class="btn btn-primary" id="newApiKey" ${canMintKeys() ? "" : "disabled"}>+ Create a key</button>
+        <span class="settings-note" style="margin:0">
+          ${live ? `${live} key${live === 1 ? "" : "s"} in use` : "No keys yet"}
+        </span>
+      </div>
+      ${canMintKeys() ? "" : `<div class="gmail-hint">Creating keys needs the app served over https — open it from your site rather than a file.</div>`}
+
+      ${keys.length ? `<div class="table-wrap" style="margin-top:14px"><table>
+        <thead><tr><th>Name</th><th>Can</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+        <tbody>
+          ${keys.map(k => `<tr class="${k.revokedAt ? "key-dead" : ""}">
+            <td>${escapeHtml(k.name || "Untitled")}${k.revokedAt ? ` <span class="pdf-tag">REVOKED</span>` : ""}</td>
+            <td class="nowrap">${(k.scopes || []).includes("write") ? "read &amp; write" : "read"}</td>
+            <td class="nowrap">${escapeHtml(fmtStampShort(k.createdAt))}</td>
+            <td class="nowrap">${escapeHtml(fmtStampShort(k.lastUsedAt))}</td>
+            <td class="right nowrap">
+              ${k.revokedAt
+                ? `<button class="btn btn-sm" data-key-del="${escapeHtml(k.hash)}">Remove</button>`
+                : `<button class="btn btn-sm btn-danger" data-key-revoke="${escapeHtml(k.hash)}">Revoke</button>`}
+            </td>
+          </tr>`).join("")}
+        </tbody></table></div>` : ""}
+
+      ${base && live ? `<div class="notes-box" style="margin-top:14px">
+        <strong>Try it</strong><br>
+        <code>curl -H "Authorization: Bearer YOUR_KEY" ${escapeHtml(base.replace(/\/$/, ""))}/v1/summary</code>
+      </div>` : ""}`;
+
+    $("#saveApiBase", card).addEventListener("click", () => {
+      commitSettingsRef?.();
+      const raw = $("#apiBaseUrl", card).value.trim();
+      if (raw && !/^https:\/\/\S+$/.test(raw)) { toast("That should be the full https:// address"); return; }
+      state.settings.apiBaseUrl = raw;
+      save();
+      renderApiCard();
+      toast(raw ? "API address saved" : "API address cleared");
+    });
+
+    $("#newApiKey", card)?.addEventListener("click", () => openApiKeyForm());
+
+    $$("[data-key-revoke]", card).forEach(b => b.addEventListener("click", async () => {
+      if (!confirm("Revoke this key? Anything using it stops working immediately.")) return;
+      b.disabled = true;
+      try { await revokeApiKey(b.dataset.keyRevoke); await renderApiCard(); toast("Key revoked"); }
+      catch (e) { console.warn(e); b.disabled = false; toast(e.message || "Could not revoke it"); }
+    }));
+
+    $$("[data-key-del]", card).forEach(b => b.addEventListener("click", async () => {
+      if (!confirm("Remove this revoked key from the list?")) return;
+      b.disabled = true;
+      try { await deleteApiKey(b.dataset.keyDel); await renderApiCard(); toast("Key removed"); }
+      catch (e) { console.warn(e); b.disabled = false; toast(e.message || "Could not remove it"); }
+    }));
+  }
+
+  function openApiKeyForm() {
+    openModal(modalShell("New API key", `
+      <form id="apiKeyForm">
+        <p class="settings-note">
+          Give the key a name you'll recognise later — what it's for, rather than what it does.
+        </p>
+        <div class="form-grid">
+          <div class="field full"><label>What is this key for? *</label>
+            <input name="name" required placeholder="e.g. Booking agent" maxlength="60">
+          </div>
+        </div>
+        <div class="section-label">What may it do?</div>
+        <label class="comp-toggle wraps" style="font-size:13.5px">
+          <input type="radio" name="scope" value="write" checked> Read and write — add clients, raise invoices, record payments
+        </label>
+        <label class="comp-toggle wraps" style="font-size:13.5px;margin-top:8px">
+          <input type="radio" name="scope" value="read"> Read only — answer questions, change nothing
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="apiKeyCancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create the key</button>
+        </div>
+      </form>`));
+
+    $("#apiKeyCancel").addEventListener("click", closeModal);
+    $("#apiKeyForm").addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = $("#apiKeyForm button[type=submit]");
+      const fd = Object.fromEntries(new FormData(e.target).entries());
+      if (!String(fd.name || "").trim()) { toast("Give the key a name"); return; }
+      btn.disabled = true;
+      btn.textContent = "Creating…";
+      try {
+        const scopes = fd.scope === "read" ? ["read"] : ["read", "write"];
+        const value = await createApiKey(fd.name, scopes);
+        showApiKeyOnce(value, scopes);
+      } catch (err) {
+        console.warn(err);
+        btn.disabled = false;
+        btn.textContent = "Create the key";
+        toast(err.message || "Could not create the key — are the Firestore rules published?");
+      }
+    });
+  }
+
+  function showApiKeyOnce(value, scopes) {
+    const base = (state.settings.apiBaseUrl || "").trim().replace(/\/$/, "") || "https://YOUR-API-ADDRESS";
+    openModal(modalShell("Your new key", `
+      <div class="notes-box" style="margin-bottom:14px">
+        <strong>Copy it now.</strong> Only a fingerprint is stored, so this is the one and only time
+        it can be shown. If it's lost, revoke it and make another.
+      </div>
+      <div class="field full">
+        <label>API key${scopes.includes("write") ? "" : " (read only)"}</label>
+        <input id="apiKeyValue" readonly value="${escapeHtml(value)}">
+      </div>
+      <div class="booking-actions">
+        <button class="btn btn-primary" id="copyApiKey">🔗 Copy key</button>
+      </div>
+      <div class="notes-box" style="margin-top:14px">
+        <strong>Point your agent at this</strong><br>
+        <code>curl -H "Authorization: Bearer ${escapeHtml(value)}" \\<br>&nbsp;&nbsp;${escapeHtml(base)}/v1/summary</code>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="apiKeyDone">Done</button>
+      </div>`));
+
+    $("#copyApiKey").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(value); toast("Key copied 🔑"); }
+      catch {
+        const input = $("#apiKeyValue");
+        input.focus(); input.select();
+        toast("Press Ctrl/Cmd+C to copy");
+      }
+    });
+    $("#apiKeyDone").addEventListener("click", () => {
+      closeModal();
+      if (currentView === "settings") renderApiCard();
+    });
   }
 
   /* ================= LIVE SHARE LINK (quotes & invoices) ==============

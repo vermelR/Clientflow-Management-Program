@@ -177,6 +177,46 @@ A shared quote lives in its own `shared/{id}` document, separate from your accou
 
 Firestore's free allowance is 50,000 reads and 20,000 writes per day, plus 1 GB stored. This app stores each account as a single small document and only writes when something changes, so a busy DJ uses a tiny fraction of that. Hundreds of users would still fit comfortably.
 
+## 🔌 API — connect an agent
+
+ClientFlow has an HTTP API so an agent, a script or another service can read and write the same account you see in the app: clients, gigs, invoices, payments, costs. Changes made through it appear in any open copy of the app within seconds, and changes made in the app are visible to the API immediately.
+
+It runs as a Firebase Cloud Function. The code is in [`functions/`](functions/), and the full interface is described in [`openapi.yaml`](openapi.yaml) — point an agent at that file and it can work out the rest.
+
+```
+GET  /v1/summary                     what came in, what is owed, what is next
+GET  /v1/clients                     POST /v1/clients
+GET  /v1/gigs?from=2027-01-01        POST /v1/gigs
+GET  /v1/invoices?status=overdue     POST /v1/invoices
+POST /v1/invoices/{id}/payments      record a deposit or a payment
+POST /v1/gigs/{id}/expenses          add a cost to a booking
+```
+
+### Deploying it
+
+Cloud Functions needs the **Blaze** (pay-as-you-go) plan. The free allowance covers roughly two million calls a month, so an agent on one account will almost certainly cost nothing, but a card has to be on file.
+
+1. Upgrade the project at [console.firebase.google.com](https://console.firebase.google.com) → ⚙️ → Usage and billing → Modify plan.
+2. `npm install -g firebase-tools && firebase login`
+3. `cd functions && npm install`
+4. `firebase deploy --only functions`
+
+The deploy prints the address the API answers on. Paste it into **Settings → API access** so the app can show you working examples.
+
+Re-publish [`firestore.rules`](firestore.rules) too — it now carries the rule that lets the app manage its own keys.
+
+### Keys
+
+In the app, **Settings → API access → Create a key**. A key is read-and-write or read-only, and is shown **once**: only its SHA-256 is stored, so nothing — not the database, not the app, not me — can read it back afterwards. Lose it and you revoke it and make another. Revoking takes effect on the next request.
+
+```bash
+curl -H "Authorization: Bearer djcf_..." https://YOUR-API-ADDRESS/v1/summary
+```
+
+### What it will not do
+
+Writes land inside a transaction, so a change from an agent can never overwrite one the app is saving at the same moment. The API does not send email: invoices, quotes and contracts still go out from the app, where your Google sign-in lives. Contracts and packages are readable but not writable — a contract's wording is frozen when it is created and signed in the app, and that is deliberate.
+
 ## 📱 Install it as an app
 
 The site is a PWA, so it installs like a native app and launches offline:

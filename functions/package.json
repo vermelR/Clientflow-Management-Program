@@ -1,0 +1,16 @@
+{
+  "name": "djclientflow-api",
+  "description": "HTTP API for DJ ClientFlow, so an agent can read and write the same data the app uses.",
+  "main": "index.js",
+  "private": true,
+  "engines": { "node": "22" },
+  "scripts": {
+    "serve": "firebase emulators:start --only functions",
+    "deploy": "firebase deploy --only functions",
+    "logs": "firebase functions:log"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.1.0"
+  }
+}
