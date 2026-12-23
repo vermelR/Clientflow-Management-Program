@@ -466,6 +466,77 @@
   }
   function invTotal(inv) { return invSubtotal(inv) + invTax(inv) - invDiscountTotal(inv); }
 
+  /* ---------------- Dashboard totals ----------------
+     One place where the headline figures are worked out. The dashboard
+     tiles read this; so does the API's /dashboard/summary, which mirrors
+     it exactly. Previously the tiles summed their own way, which is how
+     they drifted from the sections underneath them. */
+
+  function dashboardTotals() {
+    const today = todayISO();
+    const year = String(new Date().getFullYear());
+    const invoices = state.invoices || [];
+    const events = state.events || [];
+
+    const upcoming = events
+      .filter(e => eventEnd(e) >= today && e.status !== "cancelled" && e.status !== "completed")
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    return {
+      upcoming,
+      // Money actually received this year, deposits included.
+      paidThisYear: invoices
+        .flatMap(i => i.payments || [])
+        .filter(p => (p.date || "").startsWith(year))
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0),
+      // What is still owed on anything that has left draft — the same
+      // balance each invoice row shows.
+      outstanding: invoices
+        .filter(i => i.status !== "draft" && !isFullyPaid(i))
+        .reduce((sum, i) => sum + invBalance(i), 0),
+      // Costs recorded against gigs that happened this year.
+      spentThisYear: events
+        .filter(e => (e.date || "").startsWith(year) && e.status !== "cancelled")
+        .reduce((sum, e) => sum + expenseTotal(e), 0),
+      overdueCount: invoices.filter(i => invStatus(i) === "overdue").length,
+      depositCount: invoices.filter(i => invStatus(i) === "partial").length,
+      counts: {
+        clients: (state.clients || []).length,
+        gigs: events.length,
+        invoices: invoices.length,
+        openInquiries: events.filter(e => e.status === "inquiry").length,
+        holds: events.filter(e => e.status === "hold").length,
+      },
+    };
+  }
+
+  /* ---------------- The deposit rule ----------------
+     One setting, read by contracts, by the invoice quick-fill and by the
+     API. It defaults to 25% because that is what contracts have always
+     defaulted to, so nothing already saved changes meaning. */
+
+  function depositRule() {
+    const d = state.settings?.deposit;
+    if (d && (d.type === "percent" || d.type === "flat") && Number.isFinite(Number(d.value))) {
+      return { type: d.type, value: Number(d.value) };
+    }
+    return { type: "percent", value: 25 };
+  }
+
+  function depositOn(total) {
+    const rule = depositRule();
+    const cents = Math.round((Number(total) || 0) * 100);
+    const want = rule.type === "flat"
+      ? Math.round(Number(rule.value) * 100)
+      : Math.round(cents * Number(rule.value)) / 100;
+    return Math.max(0, Math.min(Math.round(want), cents)) / 100;
+  }
+
+  function depositLabel() {
+    const rule = depositRule();
+    return rule.type === "flat" ? money(rule.value) : `${rule.value}%`;
+  }
+
   /* ---------------- Payments (deposits & partial payments) ---------------- */
 
   function invPaid(inv) {
@@ -491,7 +562,7 @@
 
   const STATUS_LABEL = {
     draft: "Draft", sent: "Sent", paid: "Paid", overdue: "Overdue", partial: "Partial",
-    inquiry: "Inquiry", booked: "Booked", completed: "Completed", cancelled: "Cancelled",
+    inquiry: "Inquiry", hold: "Hold", booked: "Booked", completed: "Completed", cancelled: "Cancelled",
     signed: "Signed", void: "Void",
   };
 
@@ -628,28 +699,11 @@
     const today = todayISO();
     const year = new Date().getFullYear();
 
-    const upcoming = state.events
-      .filter(e => eventEnd(e) >= today && e.status !== "cancelled" && e.status !== "completed")
-      .sort((a, b) => a.date.localeCompare(b.date));
-
-    // Money actually received this year, deposits included.
-    const paidThisYear = state.invoices
-      .flatMap(i => i.payments || [])
-      .filter(p => (p.date || "").startsWith(String(year)))
-      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
-
-    // What's still owed on anything sent out, net of deposits.
-    const outstanding = state.invoices
-      .filter(i => i.status !== "draft" && !isFullyPaid(i))
-      .reduce((s, i) => s + invBalance(i), 0);
-
-    // Costs recorded against gigs that happened this year.
-    const spentThisYear = state.events
-      .filter(e => (e.date || "").startsWith(String(year)) && e.status !== "cancelled")
-      .reduce((sum, e) => sum + expenseTotal(e), 0);
-
-    const overdueCount = state.invoices.filter(i => invStatus(i) === "overdue").length;
-    const depositCount = state.invoices.filter(i => invStatus(i) === "partial").length;
+    // Every headline number comes from dashboardTotals(), which reads the
+    // same records the Clients, Gigs and Invoices sections list. The tiles
+    // and the sections cannot disagree because there is only one sum.
+    const totals = dashboardTotals();
+    const { upcoming, paidThisYear, outstanding, spentThisYear, overdueCount, depositCount } = totals;
 
     const recentInvoices = [...state.invoices]
       .sort((a, b) => (b.issueDate || "").localeCompare(a.issueDate || ""))
@@ -839,6 +893,20 @@
           <div class="field"><label>Phone</label><input name="phone" value="${escapeHtml(c?.phone || "")}" placeholder="(555) 123-4567"></div>
           <div class="field"><label>Company / Organization</label><input name="company" value="${escapeHtml(c?.company || "")}" placeholder="Optional"></div>
           <div class="field"><label>How they found you</label><input name="source" value="${escapeHtml(c?.source || "")}" placeholder="Referral, Instagram…"></div>
+          <div class="field"><label>Lead source</label>
+            <select name="leadSource">
+              ${["", "referral", "text", "instagram", "email", "website", "other"].map(v =>
+                `<option value="${v}" ${(c?.leadSource || "") === v ? "selected" : ""}>${v ? v[0].toUpperCase() + v.slice(1) : "—"}</option>`).join("")}
+            </select>
+          </div>
+          <div class="field"><label>Referred by</label><input name="referrerName" value="${escapeHtml(c?.referrerName || "")}" placeholder="Who sent them your way"></div>
+          <div class="field"><label>Instagram / handle</label><input name="channelHandle" value="${escapeHtml(c?.channelHandle || "")}" placeholder="@theirhandle"></div>
+          <div class="field"><label>Prefers to be reached by</label>
+            <select name="preferredContact">
+              ${["email", "phone", "instagram", "text"].map(v =>
+                `<option value="${v}" ${(c?.preferredContact || "email") === v ? "selected" : ""}>${v[0].toUpperCase() + v.slice(1)}</option>`).join("")}
+            </select>
+          </div>
           <div class="field full"><label>Notes</label><textarea name="notes" placeholder="Preferences, music taste, do-not-play list…">${escapeHtml(c?.notes || "")}</textarea></div>
         </div>
 
@@ -1077,7 +1145,7 @@
           </div>
           <div class="field"><label>Status</label>
             <select name="status">
-              ${["inquiry", "booked", "completed", "cancelled"].map(s => `<option value="${s}" ${selectedStatus === s ? "selected" : ""}>${STATUS_LABEL[s]}</option>`).join("")}
+              ${["inquiry", "hold", "booked", "completed", "cancelled"].map(s => `<option value="${s}" ${selectedStatus === s ? "selected" : ""}>${STATUS_LABEL[s]}</option>`).join("")}
             </select>
           </div>
           <div class="field"><label>Start time</label><input name="startTime" type="time" value="${escapeHtml(val("startTime"))}"></div>
@@ -1085,6 +1153,14 @@
           <div class="field"><label>Venue</label><input name="venue" value="${escapeHtml(val("venue"))}" placeholder="The Grand Ballroom"></div>
           <div class="field"><label>Venue address</label><input name="address" value="${escapeHtml(ev?.address || "")}" placeholder="123 Main St"></div>
           <div class="field"><label>Guest count</label><input name="guestCount" type="number" min="0" value="${escapeHtml(ev?.guestCount || "")}"></div>
+          <div class="field"><label>Hold expires
+              <span class="field-hint">— while the status is Hold</span></label>
+            <input name="holdExpiresAtLocal" type="date" value="${escapeHtml((ev?.holdExpiresAt || "").slice(0, 10))}">
+          </div>
+          <div class="field"><label>Next follow-up
+              <span class="field-hint">— when to chase this</span></label>
+            <input name="nextFollowUpAtLocal" type="date" value="${escapeHtml((ev?.nextFollowUpAt || "").slice(0, 10))}">
+          </div>
           <div class="field">
             <label>${ev && gigIsInvoiced(ev) ? "Invoiced" : "Quoted fee"}
               <span class="field-hint">${ev && gigIsInvoiced(ev)
@@ -1236,6 +1312,15 @@
       e.preventDefault();
       const data = Object.fromEntries(new FormData(e.target).entries());
       data.fee = data.fee ? Number(data.fee) : "";
+
+      // The two pipeline dates are entered as local dates and stored as
+      // instants, which is what the API reads and writes.
+      for (const [field, key] of [["holdExpiresAtLocal", "holdExpiresAt"], ["nextFollowUpAtLocal", "nextFollowUpAt"]]) {
+        const picked = data[field];
+        delete data[field];
+        if (picked) data[key] = new Date(picked + "T12:00:00").toISOString();
+        else if (ev) delete ev[key];
+      }
       if (data.endDate && data.endDate < data.date) {
         toast("The end date can't be before the start date");
         return;
@@ -1948,12 +2033,12 @@
       const hasItems = g.items.length > 0;
       if (!g.name && !hasItems) return;
       const anyNonComp = g.items.some(it => !it.comp);
-      const evTotal = !hasItems ? "" : (!anyNonComp ? "COMP" : money(groupSum(g)));
+      const evTotal = !hasItems ? "" : (!anyNonComp ? "Included" : money(groupSum(g)));
       rows += `<tr class="row-event"><td colspan="3">${escapeHtml(g.name || "Services")}</td><td>${evTotal}</td></tr>`;
       g.items.forEach(it => {
         if (!it.name) return;
-        const price = it.comp ? "COMP" : money(Number(it.price) || 0);
-        const total = it.comp ? "COMP" : money(itemAmount(it));
+        const price = it.comp ? "Included" : money(Number(it.price) || 0);
+        const total = it.comp ? "Included" : money(itemAmount(it));
         rows += `<tr class="row-pkg"><td>${escapeHtml(it.name)}</td><td>${it.qty || 1}</td><td>${price}</td><td>${total}</td></tr>`;
         (it.details || []).forEach(dt => {
           if (!dt.name) return;
@@ -2187,8 +2272,8 @@
         </div>
         <div class="quick-amounts">
           <span class="quick-label">Quick fill:</span>
-          <button type="button" class="chip" data-amt="${Math.round(invTotal(inv) * 0.25 * 100) / 100}">25% deposit</button>
-          <button type="button" class="chip" data-amt="${Math.round(invTotal(inv) * 0.5 * 100) / 100}">50% deposit</button>
+          <button type="button" class="chip" data-amt="${depositOn(invTotal(inv))}">Deposit (${depositLabel()})</button>
+          <button type="button" class="chip" data-amt="${Math.round(invTotal(inv) * 0.5 * 100) / 100}">50%</button>
           <button type="button" class="chip" data-amt="${Math.max(0, balance)}">Full balance</button>
         </div>
         <div class="modal-actions">
@@ -2292,7 +2377,7 @@
       (inv.groups || []).forEach(g => {
         if (g.name || g.items.length) lines.push(`${g.name || "Services"}:`);
         g.items.forEach(it => {
-          lines.push(`  • ${it.name} — ${it.qty} × ${it.comp ? "COMP" : money(it.price)}${it.comp ? "" : " = " + money(itemAmount(it))}`);
+          lines.push(`  • ${it.name} — ${it.qty} × ${it.comp ? "Included" : money(it.price)}${it.comp ? "" : " = " + money(itemAmount(it))}`);
           (it.details || []).forEach(dt => lines.push(`      - ${dt.name} × ${dt.qty}`));
         });
       });
@@ -2668,10 +2753,10 @@
       rows += `<tr><td colspan="3" style="${rowStyle}">📎 Invoice attached as a PDF</td><td style="${rowStyle}text-align:right;">${money(invTotal(inv))}</td></tr>`;
     }
     (inv.groups || []).forEach(g => {
-      rows += `<tr><td colspan="3" style="${rowStyle}font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${escapeHtml(g.name || "Services")}</td><td style="${rowStyle}text-align:right;font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${g.items.some(it => !it.comp) ? money(groupSum(g)) : "COMP"}</td></tr>`;
+      rows += `<tr><td colspan="3" style="${rowStyle}font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${escapeHtml(g.name || "Services")}</td><td style="${rowStyle}text-align:right;font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${g.items.some(it => !it.comp) ? money(groupSum(g)) : "Included"}</td></tr>`;
       g.items.forEach(it => {
         if (!it.name) return;
-        rows += `<tr><td style="${rowStyle}padding-left:24px;color:#3b7dd8;">${escapeHtml(it.name)}</td><td style="${rowStyle}text-align:right;">${it.qty || 1}</td><td style="${rowStyle}text-align:right;">${it.comp ? "COMP" : money(it.price)}</td><td style="${rowStyle}text-align:right;">${it.comp ? "COMP" : money(itemAmount(it))}</td></tr>`;
+        rows += `<tr><td style="${rowStyle}padding-left:24px;color:#3b7dd8;">${escapeHtml(it.name)}</td><td style="${rowStyle}text-align:right;">${it.qty || 1}</td><td style="${rowStyle}text-align:right;">${it.comp ? "Included" : money(it.price)}</td><td style="${rowStyle}text-align:right;">${it.comp ? "Included" : money(itemAmount(it))}</td></tr>`;
         (it.details || []).forEach(dt => {
           if (!dt.name) return;
           rows += `<tr><td style="${rowStyle}padding-left:44px;color:#666;font-size:13px;">${escapeHtml(dt.name)}</td><td style="${rowStyle}text-align:right;color:#666;font-size:13px;">${dt.qty || 1}</td><td style="${rowStyle}"></td><td style="${rowStyle}"></td></tr>`;
@@ -3029,6 +3114,16 @@
             <div class="field"><label>Next invoice number</label><input name="nextInvoiceNumber" type="number" min="1" value="${escapeHtml(s.nextInvoiceNumber)}"></div>
             <div class="field"><label>Default tax rate (%)</label><input name="taxRate" type="number" min="0" step="0.01" value="${escapeHtml(s.taxRate)}"></div>
             <div class="field"><label>Default payment terms (days)</label><input name="defaultDueDays" type="number" min="0" value="${escapeHtml(s.defaultDueDays)}"></div>
+            <div class="field"><label>Deposit
+                <span class="field-hint">— used by contracts and invoices alike</span></label>
+              <div style="display:flex;gap:8px">
+                <select name="depositType" style="flex:0 0 46%">
+                  <option value="percent" ${depositRule().type === "percent" ? "selected" : ""}>Percent of total</option>
+                  <option value="flat" ${depositRule().type === "flat" ? "selected" : ""}>Flat amount</option>
+                </select>
+                <input name="depositValue" type="number" min="0" step="0.01" value="${escapeHtml(depositRule().value)}" style="flex:1">
+              </div>
+            </div>
             <div class="field full"><label>Default invoice notes / payment instructions</label>
               <textarea name="paymentInstructions">${escapeHtml(s.paymentInstructions)}</textarea>
             </div>
@@ -3246,6 +3341,12 @@
       data.taxRate = Number(data.taxRate) || 0;
       data.nextInvoiceNumber = Number(data.nextInvoiceNumber) || 1;
       data.defaultDueDays = Number(data.defaultDueDays) || 14;
+      // One deposit rule rather than two: a contract's percentage and an
+      // invoice's quick-fill now read the same setting.
+      const depType = data.depositType === "flat" ? "flat" : "percent";
+      const depValue = Number(data.depositValue);
+      delete data.depositType; delete data.depositValue;
+      data.deposit = { type: depType, value: Number.isFinite(depValue) && depValue >= 0 ? depValue : 25 };
       data.nextContractNumber = Number(data.nextContractNumber) || 1;
       Object.assign(state.settings, data);
       // These live in their own cards but are saved together.
@@ -4854,7 +4955,7 @@ const firebaseConfig = {
             <input name="fee" type="number" min="0" step="0.01" value="${escapeHtml(fee)}">
           </div>
           <div class="field"><label>Deposit (%)</label>
-            <input name="depositPercent" type="number" min="0" max="100" value="${escapeHtml(t.depositPercent != null ? t.depositPercent : 25)}">
+            <input name="depositPercent" type="number" min="0" max="100" value="${escapeHtml(t.depositPercent != null ? t.depositPercent : (depositRule().type === "percent" ? depositRule().value : 25))}">
           </div>
           <div class="field"><label>Overtime rate (per hour)</label>
             <input name="overtimeRate" type="number" min="0" step="0.01" value="${escapeHtml(t.overtimeRate != null ? t.overtimeRate : 120)}">
