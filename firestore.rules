@@ -35,15 +35,51 @@ service cloud.firestore {
 
     // --- the account's own data --------------------------------------
 
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
     match /djclientflow/{userId} {
-      allow read, write: if request.auth != null
-                         && request.auth.uid == userId;
+      allow read, write: if isOwner(userId);
 
       // Uploaded invoice PDFs belong to the same account.
       match /files/{fileId} {
-        allow read, write: if request.auth != null
-                           && request.auth.uid == userId;
+        allow read, write: if isOwner(userId);
       }
+
+      // --- written by the API, through the Admin SDK -------------------
+      // The Admin SDK ignores these rules entirely; what follows is only
+      // about what the browser may do.
+
+      // The audit trail is append-only and, from the app, read-only:
+      // a client that could edit it could cover its tracks.
+      match /audit/{entryId} {
+        allow read: if isOwner(userId);
+        allow write: if false;
+      }
+
+      // Message history. The app may read and add to it.
+      match /communications/{commId} {
+        allow read, create: if isOwner(userId);
+        allow update, delete: if false;
+      }
+
+      // Webhook subscriptions hold a signing secret, and deliveries
+      // quote the payloads. Neither is ever served to a browser.
+      match /webhooks/{subId} {
+        allow read, write: if false;
+      }
+      match /webhookDeliveries/{deliveryId} {
+        allow read, write: if false;
+      }
+    }
+
+    // --- idempotency records -------------------------------------------
+    // Server-only. They hold the stored response of an earlier request,
+    // so exposing them would leak whatever that response contained.
+
+    match /idempotencyKeys/{recordId} {
+      allow read, write: if false;
     }
 
     // --- quotes and invoices shared on a live link --------------------
@@ -81,14 +117,31 @@ service cloud.firestore {
     // apply to; what follows is only about what the app may do, which
     // is manage its own owner's keys and nothing else.
 
+    // A key document records its owner in `uid`, not `ownerUid`, which
+    // is what the app and the API both write — so these rules check
+    // that field. (They checked `ownerUid` before, which no key document
+    // has ever carried: creating and listing keys were both denied.)
+
+    function ownsKeyExisting() {
+      return request.auth != null && resource.data.uid == request.auth.uid;
+    }
+    function ownsKeyIncoming() {
+      return request.auth != null && request.resource.data.uid == request.auth.uid;
+    }
+
     match /apiKeys/{keyHash} {
-      allow read, list: if ownsExisting();
-      allow create: if ownsIncoming()
+      allow read, list: if ownsKeyExisting();
+      allow create: if ownsKeyIncoming()
                     && request.resource.data.scopes is list
                     && request.resource.data.name is string
-                    && request.resource.data.name.size() <= 60;
-      allow update: if ownsExisting() && ownsIncoming();
-      allow delete: if ownsExisting();
+                    && request.resource.data.name.size() <= 60
+                    // A key minted in the browser can never grant itself
+                    // the power to send to clients or change settings;
+                    // those come from the CLI, which the owner runs.
+                    && request.resource.data.scopes.hasOnly(['read', 'write']);
+      allow update: if ownsKeyExisting() && ownsKeyIncoming()
+                    && request.resource.data.scopes == resource.data.scopes;
+      allow delete: if ownsKeyExisting();
     }
 
     // Anything else is denied.
