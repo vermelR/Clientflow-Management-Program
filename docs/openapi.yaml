@@ -1,0 +1,912 @@
+# GENERATED FILE — do not edit by hand.
+# Produced from the router's route table by `npm run openapi` in functions/.
+# A test asserts this file and the code describe exactly the same routes.
+openapi: 3.1.0
+info:
+  title: DJ ClientFlow API
+  version: "1.0.0"
+  description: |
+    Read and write one DJ's ClientFlow account: clients, gigs, quotes,
+    contracts, invoices, payments and follow-ups.
+
+    Authenticate with `Authorization: Bearer <api-key>`. Keys carry scopes:
+    `read`, `write`, `send` and `admin`. Preparing work needs `write`;
+    anything that reaches a client needs `send` AND approval; settings and
+    deletions need `admin`.
+
+    Timestamps are ISO 8601 in UTC. Event dates are local dates
+    (YYYY-MM-DD) in America/New_York and never shift.
+
+    Every POST accepts an `Idempotency-Key` header. The same key with the
+    same body within 24 hours replays the original response; with a
+    different body it is a 409.
+servers:
+  - url: https://YOUR-FUNCTION-URL
+    description: The address `firebase deploy` printed for the `api` function
+security:
+  - BearerKey: []
+components:
+  securitySchemes:
+    BearerKey:
+      type: http
+      scheme: bearer
+  parameters:
+    Limit:
+      { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+    Cursor:
+      { name: cursor, in: query, schema: { type: string }, description: From a previous response's next_cursor }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, enum: [invalid_request, unauthenticated, forbidden_scope, not_found, conflict, unprocessable, needs_approval, rate_limited, internal] }
+            message: { type: string }
+            fields: { type: object, additionalProperties: { type: string } }
+            request_id: { type: string }
+    Page:
+      type: object
+      properties:
+        data: { type: array, items: { type: object } }
+        next_cursor: { type: [string, 'null'] }
+paths:
+  /health:
+    get:
+      summary: Liveness, version and server time
+      security: []
+      responses:
+        "200": { description: The service is up }
+  /api/v1/audit-log:
+    get:
+      summary: "Every write, append-only"
+      x-required-scope: read
+      parameters:
+        - { name: since, in: query, schema: { type: string } }
+        - { name: resource, in: query, schema: { type: string } }
+        - { name: actor, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/availability:
+    get:
+      summary: "Whether a date and time is free"
+      x-required-scope: read
+      parameters:
+        - { name: date, in: query, schema: { type: string } }
+        - { name: start, in: query, schema: { type: string } }
+        - { name: end, in: query, schema: { type: string } }
+        - { name: buffer_minutes, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/clients:
+    get:
+      summary: "List clients"
+      x-required-scope: read
+      parameters:
+        - { name: search, in: query, schema: { type: string } }
+        - { name: lead_source, in: query, schema: { type: string } }
+        - { name: type, in: query, schema: { type: string } }
+        - { name: has_email, in: query, schema: { type: string } }
+        - { name: has_phone, in: query, schema: { type: string } }
+        - { name: updated_since, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Add a client"
+      description: "409 with the existing client's id if the email, phone or handle is already on file. Send allow_duplicate to override."
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/clients/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      summary: "Soft-delete a client (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      summary: "One client, with gigs, invoices, lifetime paid and what is open"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    patch:
+      summary: "Change a client — including logging an email or phone when a referral replies"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/clients/{id}/communications:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: "That client's message history"
+      x-required-scope: read
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Log a conversation with that client"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/clients/{id}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Restore a soft-deleted client (admin)"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/communications:
+    get:
+      summary: "Message history"
+      x-required-scope: read
+      parameters:
+        - { name: client_id, in: query, schema: { type: string } }
+        - { name: gig_id, in: query, schema: { type: string } }
+        - { name: since, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Log a conversation"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/contracts:
+    get:
+      summary: "List contracts"
+      x-required-scope: read
+      parameters:
+        - { name: status, in: query, schema: { type: string } }
+        - { name: client_id, in: query, schema: { type: string } }
+        - { name: gig_id, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Draw up a contract from a gig"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/contracts/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: "One contract"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    patch:
+      summary: "Change an unsigned contract"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/contracts/{id}/send:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Send a contract for signature (send scope + approval)"
+      x-required-scope: send
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/dashboard/summary:
+    get:
+      summary: "Counts and money totals, computed from the same records the lists return"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/export:
+    get:
+      summary: "Full JSON export of the account (admin)"
+      x-required-scope: admin
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/follow-ups/due:
+    get:
+      summary: "Follow-ups whose date has arrived, with full context"
+      x-required-scope: read
+      parameters:
+        - { name: before, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs:
+    get:
+      summary: "List gigs and enquiries"
+      x-required-scope: read
+      parameters:
+        - { name: status, in: query, schema: { type: string } }
+        - { name: client_id, in: query, schema: { type: string } }
+        - { name: date_from, in: query, schema: { type: string } }
+        - { name: date_to, in: query, schema: { type: string } }
+        - { name: search, in: query, schema: { type: string } }
+        - { name: needs_approval, in: query, schema: { type: string } }
+        - { name: updated_since, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Create a gig"
+      description: "Creating one as booked requires approved_by \"rohan\" or an admin key."
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      summary: "Soft-delete a gig (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      summary: "One gig, with client, money, contract and invoice state, messages and next actions"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    patch:
+      summary: "Change a gig or move it along the pipeline"
+      description: "Status transitions are validated. Booking needs approval; un-booking needs an admin key."
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs/{id}/booking-bundle:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Prepare the contract and deposit invoice as drafts"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs/{id}/booking-bundle/send:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Send the prepared bundle (send scope + approval)"
+      x-required-scope: send
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs/{id}/expenses:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Add a cost to a gig"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs/{id}/quote:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Build and save a quote on a gig"
+      description: "Returns lines, subtotal, deposit and balance. Anything off the rate card, discounted or unpriced comes back needs_approval with reasons, saved as a draft. Does not send."
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs/{id}/quote/send:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Send a quote (send scope + approval)"
+      x-required-scope: send
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/gigs/{id}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Restore a soft-deleted gig (admin)"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/inquiries:
+    post:
+      summary: "Log an enquiry: find-or-create the client, open the gig, record the first message"
+      description: "The main entry point for a forwarded text or DM. Fully idempotent."
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/invoices:
+    get:
+      summary: "List invoices"
+      x-required-scope: read
+      parameters:
+        - { name: status, in: query, schema: { type: string } }
+        - { name: client_id, in: query, schema: { type: string } }
+        - { name: gig_id, in: query, schema: { type: string } }
+        - { name: overdue, in: query, schema: { type: string } }
+        - { name: updated_since, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Raise an invoice"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/invoices/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      summary: "Soft-delete an invoice with no payments (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    get:
+      summary: "One invoice"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    patch:
+      summary: "Change an invoice's status, dates or notes"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/invoices/{id}/payments:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Record a payment or deposit"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/invoices/{id}/send:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Send an invoice (send scope + approval)"
+      x-required-scope: send
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/me:
+    get:
+      summary: "Who this key belongs to, and what it may do"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/needs-attention:
+    get:
+      summary: "What actually needs Rohan, worst first"
+      x-required-scope: read
+      parameters:
+        - { name: severity, in: query, schema: { type: string } }
+        - { name: kind, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/packages:
+    get:
+      summary: "The rate card"
+      x-required-scope: read
+      parameters:
+        - { name: active, in: query, schema: { type: string } }
+        - { name: event_type, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Add a package (admin)"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/packages/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      summary: "Soft-delete a package (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    patch:
+      summary: "Change a package (admin)"
+      x-required-scope: write
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/settings:
+    get:
+      summary: "Business settings, including the one deposit rule"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    patch:
+      summary: "Change settings (admin). Invoice and contract counters cannot be reset here."
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/webhooks:
+    get:
+      summary: "Webhook subscriptions (admin)"
+      x-required-scope: admin
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    post:
+      summary: "Subscribe to events (admin). The signing secret is shown once."
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/webhooks/deliveries:
+    get:
+      summary: "Recent delivery attempts (admin)"
+      x-required-scope: admin
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/webhooks/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      summary: "Remove a subscription (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/webhooks/{id}/test:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Send a test event (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
