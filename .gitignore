@@ -1,0 +1,17 @@
+# Secrets — never commit these.
+.env
+.env.*
+!.env.example
+*serviceAccount*.json
+*service-account*.json
+*-key.json
+
+# Build output and dependencies.
+functions/lib/
+functions/node_modules/
+node_modules/
+
+# Local tooling noise.
+.firebase/
+*.log
+.DS_Store
