@@ -179,43 +179,52 @@ Firestore's free allowance is 50,000 reads and 20,000 writes per day, plus 1 GB 
 
 ## 🔌 API — connect an agent
 
-ClientFlow has an HTTP API so an agent, a script or another service can read and write the same account you see in the app: clients, gigs, invoices, payments, costs. Changes made through it appear in any open copy of the app within seconds, and changes made in the app are visible to the API immediately.
+ClientFlow has an HTTP API and an MCP server, so an agent can run the minor
+parts of the business: logging enquiries, checking availability, updating
+contact details, preparing quotes, contracts and invoices, and tracking
+follow-ups. Changes appear in any open copy of the app within seconds.
 
-It runs as a Firebase Cloud Function. The code is in [`functions/`](functions/), and the full interface is described in [`openapi.yaml`](openapi.yaml) — point an agent at that file and it can work out the rest.
+**Pricing, sending anything to a client, and booking a date stay yours.** An
+agent key carries `read` and `write`, which is enough to prepare everything
+and not enough to send any of it. Anything off the rate card saves as a
+flagged draft that says why.
 
 ```
-GET  /v1/summary                     what came in, what is owed, what is next
-GET  /v1/clients                     POST /v1/clients
-GET  /v1/gigs?from=2027-01-01        POST /v1/gigs
-GET  /v1/invoices?status=overdue     POST /v1/invoices
-POST /v1/invoices/{id}/payments      record a deposit or a payment
-POST /v1/gigs/{id}/expenses          add a cost to a booking
+GET  /api/v1/needs-attention          what actually needs you, worst first
+GET  /api/v1/follow-ups/due           with enough context to write the reply
+POST /api/v1/inquiries                a forwarded text becomes a client + gig
+GET  /api/v1/availability?date=…      is this date free, with setup buffers
+POST /api/v1/gigs/{id}/quote          build a quote from the rate card
+POST /api/v1/gigs/{id}/booking-bundle contract + deposit invoice, as drafts
+POST /api/v1/invoices/{id}/payments   record a Venmo, Zelle or cheque payment
+GET  /api/v1/dashboard/summary        the headline numbers
 ```
+
+| Document | What is in it |
+|---|---|
+| [docs/API.md](docs/API.md) | Every endpoint, with curl. Auth, scopes, errors, idempotency, the approval gates. |
+| [docs/openapi.yaml](docs/openapi.yaml) | The machine-readable spec. Generated from the routes; a test fails if it drifts. |
+| [docs/MCP.md](docs/MCP.md) | The tools, the client config, and a worked example. |
+| [docs/DEPLOY.md](docs/DEPLOY.md) | Deploying, keys, the backfill, verification and rollback. |
+| [docs/api-audit.md](docs/api-audit.md) | How the app is actually built, and every assumption the API makes. |
 
 ### Deploying it
 
-Cloud Functions needs the **Blaze** (pay-as-you-go) plan. The free allowance covers roughly two million calls a month, so an agent on one account will almost certainly cost nothing, but a card has to be on file.
+Nothing is deployed yet. The four steps, in [docs/DEPLOY.md](docs/DEPLOY.md)
+in full:
 
-1. Upgrade the project at [console.firebase.google.com](https://console.firebase.google.com) → ⚙️ → Usage and billing → Modify plan.
-2. `npm install -g firebase-tools && firebase login`
-3. `cd functions && npm install`
-4. `firebase deploy --only functions`
-
-The deploy prints the address the API answers on. Paste it into **Settings → API access** so the app can show you working examples.
-
-Re-publish [`firestore.rules`](firestore.rules) too — it now carries the rule that lets the app manage its own keys.
-
-### Keys
-
-In the app, **Settings → API access → Create a key**. A key is read-and-write or read-only, and is shown **once**: only its SHA-256 is stored, so nothing — not the database, not the app, not me — can read it back afterwards. Lose it and you revoke it and make another. Revoking takes effect on the next request.
-
-```bash
-curl -H "Authorization: Bearer djcf_..." https://YOUR-API-ADDRESS/v1/summary
-```
+1. **Publish `firestore.rules` first** — this fixes a live bug where creating
+   or listing an API key in the app was denied.
+2. Upgrade the project to the Blaze plan.
+3. `cd functions && npm install && npm test && firebase deploy --only functions:api`
+4. `npm run api-key:create -- --name muse --scopes read,write`
 
 ### What it will not do
 
-Writes land inside a transaction, so a change from an agent can never overwrite one the app is saving at the same moment. The API does not send email: invoices, quotes and contracts still go out from the app, where your Google sign-in lives. Contracts and packages are readable but not writable — a contract's wording is frozen when it is created and signed in the app, and that is deliberate.
+It cannot send email: the Gmail credential lives in your signed-in browser,
+not on the server. The send endpoints enforce the gate, mark the record ready
+and log the follow-up; the app still does the delivering. Contracts stay
+read-mostly — their wording is frozen when they are signed.
 
 ## 📱 Install it as an app
 
