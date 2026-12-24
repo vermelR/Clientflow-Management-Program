@@ -75,16 +75,9 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = parseArgs(rest);
 
-  const { initializeApp, applicationDefault, getApps } = await import("firebase-admin/app");
-  const { getFirestore } = await import("firebase-admin/firestore");
-  if (!getApps().length) {
-    initializeApp({
-      credential: applicationDefault(),
-      projectId: process.env.GOOGLE_CLOUD_PROJECT ?? process.env.DJCF_PROJECT_ID,
-    });
-  }
-  const { FirestoreStore } = await import("../firestoreStore");
-  const store = new FirestoreStore(getFirestore());
+  const { openStore } = await import("./connect");
+  const { store, where } = await openStore();
+  console.log(where);
 
   const uid = String(args.uid ?? process.env.DJCF_OWNER_UID ?? "");
   if (!uid) throw new Error("Pass --uid <your firebase uid>, or set DJCF_OWNER_UID. It is shown in Settings → Cloud sync.");
@@ -94,6 +87,9 @@ async function main() {
       const name = String(args.name ?? "");
       if (!name) throw new Error("Pass --name <label>, e.g. --name muse");
       const scopes = parseScopes(args.scopes as string);
+      if ((await store.listKeys(uid)).some(k => k.name === name && !k.revokedAt)) {
+        throw new Error(`There is already an active key called "${name}". Use api-key:rotate to replace it.`);
+      }
       const { value, record } = await createKey(store, { uid, name, scopes });
       console.log(`\nKey "${record.name}" created with scopes: ${record.scopes.join(", ")}\n`);
       console.log(`  ${value}\n`);

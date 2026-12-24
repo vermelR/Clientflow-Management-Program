@@ -3,3 +3,6 @@ node_modules/
 # A service account key must never be committed: the API authenticates
 # callers with its own keys, and Cloud Functions needs no file here.
 *serviceAccount*.json
+
+# Compiled tests.
+.build/

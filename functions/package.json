@@ -7,11 +7,11 @@
     "node": "22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run clean --silent && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test lib/test/*.test.js",
-    "test:only": "node --test lib/test/*.test.js",
-    "serve": "npm run build && firebase emulators:start --only functions,firestore",
+    "test": "npm run build:test --silent && node --test .build/test/*.test.js",
+    "test:only": "node --test .build/test/*.test.js",
+    "serve": "npm run build && cd .. && firebase emulators:start --only functions,firestore,auth --project demo-djcf",
     "deploy": "npm run build && firebase deploy --only functions",
     "logs": "firebase functions:log",
     "api-key:create": "npm run build --silent && node lib/cli/apiKey.js create",
@@ -19,8 +19,13 @@
     "api-key:revoke": "npm run build --silent && node lib/cli/apiKey.js revoke",
     "api-key:rotate": "npm run build --silent && node lib/cli/apiKey.js rotate",
     "backfill": "npm run build --silent && node lib/cli/backfill.js",
-    "test:emulator": "npm run build && firebase emulators:exec --only firestore --project djcf-emulator-test \"node --test lib/test/emulator.test.js\"",
-    "openapi": "npm run build --silent && node lib/src/cli/openapi.js"
+    "test:emulator": "npm run build --silent && npm run build:test --silent && cd .. && firebase emulators:exec --only firestore,functions,auth --project demo-djcf \"cd functions && node --test --test-concurrency=1 .build/test/emulator/*.test.js\"",
+    "openapi": "npm run build --silent && node lib/cli/openapi.js",
+    "clean": "node -e \"fs.rmSync(process.argv[1],{recursive:true,force:true})\" lib",
+    "build:test": "node -e \"fs.rmSync(process.argv[1],{recursive:true,force:true})\" .build && tsc -p tsconfig.json",
+    "lint": "eslint src test",
+    "seed:emulator": "npm run build:test --silent && node .build/test/seedEmulator.js",
+    "mcp": "node lib/mcp/stdio.js"
   },
   "dependencies": {
     "firebase-admin": "^13.0.0",
@@ -28,7 +33,10 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^22.0.0",
-    "typescript": "^5.6.0"
+    "eslint": "^10.17.0",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.77.0"
   }
 }
