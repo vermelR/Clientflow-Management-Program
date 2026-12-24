@@ -224,7 +224,7 @@ const CATALOGUE: McpTool[] = [
   {
     name: "list_needs_attention",
     description:
-      "What actually needs Rohan: overdue invoices, unsigned contracts, stale enquiries, holds about to lapse, gigs missing an email or a fee, balances due soon, follow-ups due. Sorted worst first, each with a suggested next action. This is the one to call when asked what needs doing.",
+      "What actually needs Rohan: overdue invoices, unsigned contracts, stale enquiries, holds about to lapse, gigs missing an email or phone number, balances due soon, follow-ups due. Sorted worst first, each with a suggested next action. This is the one to call when asked what needs doing.",
     inputSchema: obj({
       severity: { ...str("Only this severity."), enum: ["critical", "high", "medium", "low"] },
       limit: int("Cap the list."),

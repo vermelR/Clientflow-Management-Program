@@ -403,6 +403,16 @@ test("needs-attention: a missing email is called out ahead of a missing phone", 
   assert.match(missing.suggestedAction, /email first/);
 });
 
+test("needs-attention: a gig with no fee is not missing anything, because invoices hold the price", () => {
+  const account = seedAccount();
+  const gig = account.events.find(g => g.id === "gig-haldi")!;
+  assert.ok(account.clients.find(c => c.id === gig.clientId)!.phone, "the client's details are complete");
+  gig.fee = "";
+  const missing = computeNeedsAttention(account, TODAY, NOW).filter(i => i.kind === "missing_details");
+  assert.ok(!missing.some(i => i.gigId === gig.id));
+  assert.ok(missing.length && missing.every(i => !/fee/.test(i.title)));
+});
+
 test("dashboard: the totals are computed from the same records the sections list", () => {
   const account = seedAccount();
   const d = computeDashboard(account, TODAY, NOW);

@@ -1131,7 +1131,7 @@
   function gigGaps(e) {
     return [
       ...missingContact(clientById(e.clientId)).map(x => `client's ${x}`),
-      e.dateTbd && "date", !gigRevenue(e) && "fee",
+      e.dateTbd && "date",
     ].filter(Boolean);
   }
   const isOpenGig = e => e.status === "inquiry" || e.status === "hold";

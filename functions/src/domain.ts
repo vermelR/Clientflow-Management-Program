@@ -531,7 +531,7 @@ export function computeNeedsAttention(account: Account, today: LocalDate, now: D
       const missing: string[] = [];
       if (!client?.email) missing.push("email");
       if (!client?.phone) missing.push("phone");
-      if (gig.fee === "" || gig.fee == null) missing.push("fee");
+      // Not the fee: what a job costs is on its invoice, not on the gig.
       if (missing.length) {
         items.push({
           kind: "missing_details",
