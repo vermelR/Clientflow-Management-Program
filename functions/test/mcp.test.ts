@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 
 import { handleRpc, availableTools, type JsonRpcRequest } from "../src/mcp/server";
 import { TOOLS } from "../src/mcp/tools";
-import { buildStore, KEYS, NOW } from "./fixtures";
-import { planBackfill, applyBackfill, STANDARD_RATE_CARD } from "../src/cli/backfill";
+import { buildStore, KEYS, NOW, UID } from "./fixtures";
+import { backfill, missingPackages, runBackfill, STANDARD_RATE_CARD } from "../src/cli/backfill";
 import { parseScopes, parseArgs, createKey, revokeKey, rotateKey } from "../src/cli/apiKey";
 import { seedAccount } from "./fixtures";
 
@@ -30,7 +30,7 @@ test("mcp: initialize answers with the protocol version and what the server is f
 });
 
 test("mcp: the initialized notification gets no reply", async () => {
-  assert.equal(await handleRpc(rpc("notifications/initialized"), opts()), null);
+  assert.equal(await handleRpc({ jsonrpc: "2.0", method: "notifications/initialized" }, opts()), null);
 });
 
 test("mcp: every tool has a schema and a description an agent can act on", async () => {
@@ -121,14 +121,11 @@ test("mcp: a revoked key fails every tool", async () => {
   assert.equal((res!.result as { isError: boolean }).isError, true);
 });
 
-test("mcp: booking through update_gig still needs Rohan", async () => {
-  const res = await handleRpc(
-    rpc("tools/call", { name: "update_gig", arguments: { id: "gig-hold", status: "booked" } }),
-    opts(),
-  );
-  const result = res!.result as { isError: boolean; structuredContent: { error: { code_detail: string } } };
-  assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.error.code_detail, "approval_required");
+test("mcp: update_gig cannot book, and cannot claim Rohan's approval", async () => {
+  for (const args of [{ status: "booked" }, { fee: 100, approved_by: "rohan" }]) {
+    const res = await handleRpc(rpc("tools/call", { name: "update_gig", arguments: { id: "gig-hold", ...args } }), opts());
+    assert.equal(res!.error!.code, -32602);
+  }
 });
 
 test("mcp: mark_booked, once enabled, still enforces approval", async () => {
@@ -211,69 +208,56 @@ test("cli: revoking takes effect, and rotating replaces without losing the scope
 
 /* ---------------- backfill ---------------- */
 
+/** The account as it is today: none of this pass's fields. */
+const oldAccount = () => {
+  const account = seedAccount();
+  for (const p of account.packages) { delete p.pricingStatus; delete p.isIncluded; delete p.active; }
+  account.packages.find(p => p.id === "pk-cocktail")!.price = 0;
+  for (const c of account.clients) delete c.preferredContact;
+  return account;
+};
+
 test("backfill: a dry run describes every change and writes nothing", async () => {
   const store = buildStore();
-  const before = JSON.stringify(await store.readAccount("test-uid-rohan"));
-  const account = await store.readAccount("test-uid-rohan");
-  const changes = planBackfill(account!);
-
-  assert.ok(changes.length > 0);
-  assert.ok(changes.every(c => c.why.length > 0), "every change explains itself");
+  const before = JSON.stringify(await store.readAccount(UID));
+  const changes = await runBackfill(store, UID, false);
   assert.ok(changes.some(c => c.path === "settings.deposit"));
-  assert.equal(JSON.stringify(await store.readAccount("test-uid-rohan")), before, "nothing was written");
+  assert.ok(changes.every(c => c.why.length > 0), "every change explains itself");
+  assert.equal(JSON.stringify(await store.readAccount(UID)), before, "nothing was written");
+  assert.deepEqual(await runBackfill(store, UID, true), changes, "applying does what the dry run said");
 });
 
-test("backfill: it is additive — no existing value is overwritten", () => {
-  const account = seedAccount();
-  const originalPrices = account.packages.map(p => ({ id: p.id, price: p.price }));
-  const originalInvoiceCounter = account.settings.nextInvoiceNumber;
-
-  const after = applyBackfill(JSON.parse(JSON.stringify(account)));
-
-  for (const original of originalPrices) {
-    const now = after.packages.find(p => p.id === original.id)!;
-    assert.deepEqual(now.price, original.price, `${now.name}'s price must not change`);
-  }
-  assert.equal(after.settings.nextInvoiceNumber, originalInvoiceCounter, "numbering is never reset");
-  assert.equal(after.clients.length, account.clients.length);
-  assert.equal(after.invoices.length, account.invoices.length);
+test("backfill: it only fills gaps, and running it again finds none", () => {
+  const before = oldAccount(), after = oldAccount();
+  backfill(after);
+  assert.deepEqual(after.packages.map(p => p.price), before.packages.map(p => p.price), "no price changes");
+  assert.deepEqual(after.invoices, before.invoices);
+  assert.deepEqual(after.contracts, before.contracts);
+  assert.deepEqual(after.events, before.events);
+  assert.equal(after.settings.nextInvoiceNumber, before.settings.nextInvoiceNumber, "numbering is never reset");
+  assert.deepEqual(after.settings.deposit, { type: "percent", value: before.contracts[0].terms!.depositPercent });
+  assert.deepEqual(backfill(after), [], "a second run has nothing left to do");
 });
 
-test("backfill: it is idempotent — running it twice changes nothing the second time", () => {
-  const once = applyBackfill(seedAccount());
-  const planAfter = planBackfill(JSON.parse(JSON.stringify(once)));
-  assert.deepEqual(planAfter, [], "a second run has nothing left to do");
+test("backfill: $0 and unpriced packages are flagged for a look", () => {
+  const changes = backfill(oldAccount());
+  const of = (id: string) => changes.find(c => c.path === `packages.${id}.pricingStatus`)!;
+  assert.deepEqual([of("pk-cocktail").to, of("pk-cocktail").flagged], ["included", true]);
+  assert.deepEqual([of("pk-sparklers").to, of("pk-sparklers").flagged], ["tbd", true]);
+  assert.deepEqual([of("pk-haldi").to, of("pk-haldi").flagged], ["set", false]);
 });
 
-test("backfill: the deposit default is 25% and matches what contracts already do", () => {
-  const account = seedAccount();
-  assert.equal(account.settings.deposit, undefined, "the fixture starts without one, like the live account");
-  const after = applyBackfill(account);
-  assert.deepEqual(after.settings.deposit, { type: "percent", value: 25 });
-  const existingContract = after.contracts[0];
-  assert.equal(existingContract.terms!.depositPercent, 25, "which is exactly what the existing contract says");
-});
+test("backfill: standard packages are only added when asked, and lookalikes are pointed out", () => {
+  const account = oldAccount();
+  account.packages.find(p => p.id === "pk-haldi")!.name = "Haldi package";
+  assert.deepEqual(missingPackages(account).map(m => m.pkg.name), ["Haldi, basic sound package"]);
+  assert.match(missingPackages(account)[0].why, /"Haldi package" costs the same/);
 
-test("backfill: seeds the standard rate card without touching packages already there", () => {
-  const account = seedAccount();
-  const before = account.packages.length;
-  const after = applyBackfill(account);
-  // Every seeded name already exists in the fixture except none —
-  // check that nothing was duplicated.
-  for (const seed of STANDARD_RATE_CARD) {
-    const matches = after.packages.filter(p => p.name.trim().toLowerCase() === seed.name.trim().toLowerCase());
-    assert.equal(matches.length, 1, `"${seed.name}" must appear exactly once`);
-  }
-  assert.ok(after.packages.length >= before);
-});
-
-test("backfill: a $0 package is flagged for review rather than silently reinterpreted", () => {
-  const account = seedAccount();
-  account.packages.push({ id: "pk-mystery", name: "Mystery freebie", price: 0 });
-  const changes = planBackfill(account);
-  const flagged = changes.find(c => c.path.includes("pk-mystery") || c.why.includes("Mystery freebie"));
-  assert.ok(flagged, "a $0 package must be surfaced");
-  assert.match(flagged!.why, /FLAGGED/);
+  const count = account.packages.length;
+  backfill(account);
+  assert.equal(account.packages.length, count);
+  backfill(account, { seedRateCard: true });
+  for (const seed of STANDARD_RATE_CARD) assert.equal(account.packages.filter(p => p.name === seed.name).length, 1);
 });
 
 /* ---------------- the spec cannot drift from the code ---------------- */
@@ -302,10 +286,10 @@ test("openapi: the generated spec is valid YAML and lists every path", async () 
   }
   // Every authenticated operation says which scope it needs. The only
   // operations without one are those explicitly marked `security: []`.
-  const operations = spec.split("\n").filter(l => /^    (get|post|patch|delete):$/.test(l)).length;
+  const operations = spec.split("\n").filter(l => /^ {4}(get|post|patch|delete):$/.test(l)).length;
   const scopes = spec.split("\n").filter(l => l.includes("x-required-scope")).length;
   const publicOps = spec.split("\n").filter(l => l.trim() === "security: []").length;
-  assert.equal(publicOps, 1, "only /health is public");
+  assert.equal(publicOps, 2, "only /health and the website form are public");
   assert.equal(operations - publicOps, scopes, "every authenticated operation must declare its scope");
 });
 

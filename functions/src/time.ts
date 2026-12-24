@@ -68,3 +68,27 @@ export function ageInDays(instant: Instant | undefined | null, now: Date = new D
   if (Number.isNaN(t)) return null;
   return Math.floor((now.getTime() - t) / 86400000);
 }
+
+/** Where Rohan's clock stands at an instant: his date, and minutes past midnight. */
+export function localParts(instant: Instant, timeZone = OWNER_TIMEZONE): { date: LocalDate; minutes: number } | null {
+  const t = Date.parse(instant);
+  if (Number.isNaN(t)) return null;
+  const at = new Date(t);
+  const hm = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(at);
+  return { date: todayLocal(at, timeZone), minutes: minutesOfDay(hm) ?? 0 };
+}
+
+/** What is wrong with a gig's dates and times, if anything. A set that
+    ends "before" it starts runs past midnight, which is normal for a
+    wedding; one that would run past noon the next day is a typo. */
+export function dateProblem(date: LocalDate, endDate?: LocalDate | null, start?: string, end?: string): { field: string; message: string } | null {
+  if (endDate && endDate < date) return { field: "end_date", message: "end_date must not be before date" };
+  const s = start ? minutesOfDay(start) : null, e = end ? minutesOfDay(end) : null;
+  if (e != null && s == null) return null;
+  if (s == null || e == null || (endDate && endDate > date)) return null;
+  if (e === s) return { field: "end_time", message: "end_time must be after start_time" };
+  if (e < s && e + 1440 - s > 12 * 60) {
+    return { field: "end_time", message: "end_time must be after start_time (or in the early hours of the next morning)" };
+  }
+  return null;
+}

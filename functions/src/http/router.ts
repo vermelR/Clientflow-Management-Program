@@ -5,12 +5,12 @@
    that calls a service, and the services are what the MCP tools call
    too, so the two can never drift apart. */
 
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ApiError } from "../errors";
 import { newRequestId } from "../ids";
-import { newIdempotencyRecord, type Store } from "../store";
-import { fieldErrors, listQuery } from "../schemas";
+import { execute } from "../execute";
+import type { Store } from "../store";
+import { fieldErrors } from "../schemas";
 import { toInstant } from "../time";
 import type { Ctx, DomainEvent } from "../services/context";
 import { authenticate, touchKey } from "./auth";
@@ -20,6 +20,10 @@ import * as catalog from "../services/catalog";
 import * as billing from "../services/billing";
 import * as ops from "../services/ops";
 import * as webhooks from "../services/webhooks";
+import * as templates from "../services/templates";
+import { submitPublicInquiry, THANKS, type BotCheck } from "../services/publicInquiries";
+import { handleRpc, type JsonRpcRequest } from "../mcp/server";
+import { siteUrl } from "../documents";
 
 export const API_VERSION = "1.0.0";
 export const BASE_PATH = "/api/v1";
@@ -37,168 +41,94 @@ export interface ApiResponse {
   status: number;
   body: unknown;
   headers: Record<string, string>;
+  /** What may be logged about the request. Never a body, never a path
+      with somebody's search text in it. */
+  log?: { route: string; actor?: string; keyName?: string };
 }
 
 type Handler = (ctx: Ctx, params: Record<string, string>, req: ApiRequest) => Promise<unknown>;
 
-interface Route {
-  method: string;
-  pattern: string;
-  handler: Handler;
-  /** Routes that create or change something take an Idempotency-Key. */
-  idempotent?: boolean;
-}
+interface Route { method: string; pattern: string; handler: Handler }
 
 const routes: Route[] = [];
-const route = (method: string, pattern: string, handler: Handler, idempotent = false) =>
-  routes.push({ method, pattern, handler, idempotent });
+const route = (method: string, pattern: string, handler: Handler) => routes.push({ method, pattern, handler });
 
-/* ---------------- query helpers ---------------- */
-
-const one = (v: string | string[] | undefined): string | undefined =>
-  Array.isArray(v) ? v[0] : v;
-
-const bool = (v: string | string[] | undefined): boolean | undefined => {
-  const s = one(v);
-  if (s === undefined) return undefined;
-  return s === "true" || s === "1" || s === "yes";
-};
-
-function page(req: ApiRequest) {
-  return listQuery.parse({
-    limit: one(req.query.limit),
-    cursor: one(req.query.cursor),
-    updated_since: one(req.query.updated_since),
-  });
-}
+/** The query string as an object; each service validates its own. */
+const query = (req: ApiRequest): Record<string, string | undefined> =>
+  Object.fromEntries(Object.entries(req.query).map(([k, v]) => [k, (Array.isArray(v) ? v[0] : v) || undefined]));
 
 /* ---------------- routes ---------------- */
 
-route("GET", "/me", async ctx => ops.whoAmI(ctx));
+route("GET", "/me", ctx => ops.whoAmI(ctx));
 
-route("GET", "/clients", async (ctx, _p, req) => {
-  const p = page(req);
-  return clients.listClients(ctx, {
-    search: one(req.query.search),
-    lead_source: one(req.query.lead_source),
-    type: one(req.query.type),
-    has_email: bool(req.query.has_email),
-    has_phone: bool(req.query.has_phone),
-    include_deleted: bool(req.query.include_deleted),
-    updated_since: p.updated_since,
-    limit: p.limit,
-    cursor: p.cursor,
-  });
-});
-route("POST", "/clients", async (ctx, _p, req) => clients.createClientRecord(ctx, req.body), true);
-route("GET", "/clients/:id", async (ctx, p) => clients.getClient(ctx, p.id));
-route("PATCH", "/clients/:id", async (ctx, p, req) => clients.updateClientRecord(ctx, p.id, req.body), true);
-route("DELETE", "/clients/:id", async (ctx, p) => clients.deleteClient(ctx, p.id));
-route("POST", "/clients/:id/restore", async (ctx, p) => clients.restoreClient(ctx, p.id));
-route("GET", "/clients/:id/communications", async (ctx, p, req) => {
-  const q = page(req);
-  return clients.listCommunications(ctx, { client_id: p.id, limit: q.limit, cursor: q.cursor });
-});
-route("POST", "/clients/:id/communications", async (ctx, p, req) =>
-  clients.logCommunication(ctx, { ...(req.body as object ?? {}), client_id: p.id }), true);
+route("GET", "/clients", (ctx, _p, req) => clients.listClients(ctx, query(req)));
+route("POST", "/clients", (ctx, _p, req) => clients.createClientRecord(ctx, req.body));
+route("GET", "/clients/:id", (ctx, p) => clients.getClient(ctx, p.id));
+route("PATCH", "/clients/:id", (ctx, p, req) => clients.updateClientRecord(ctx, p.id, req.body));
+route("DELETE", "/clients/:id", (ctx, p) => clients.deleteClient(ctx, p.id));
+route("POST", "/clients/:id/restore", (ctx, p) => clients.restoreClient(ctx, p.id));
+route("GET", "/clients/:id/communications", (ctx, p, req) => clients.listCommunications(ctx, { ...query(req), client_id: p.id }));
+route("POST", "/clients/:id/communications", (ctx, p, req) =>
+  clients.logCommunication(ctx, { ...(req.body as object ?? {}), client_id: p.id }));
 
-route("GET", "/gigs", async (ctx, _p, req) => {
-  const p = page(req);
-  return gigs.listGigs(ctx, {
-    status: one(req.query.status) as never,
-    client_id: one(req.query.client_id),
-    date_from: one(req.query.date_from),
-    date_to: one(req.query.date_to),
-    search: one(req.query.search),
-    needs_approval: bool(req.query.needs_approval),
-    include_deleted: bool(req.query.include_deleted),
-    updated_since: p.updated_since,
-    limit: p.limit,
-    cursor: p.cursor,
-  });
-});
-route("POST", "/gigs", async (ctx, _p, req) => gigs.createGigRecord(ctx, req.body), true);
-route("GET", "/gigs/:id", async (ctx, p) => gigs.getGig(ctx, p.id));
-route("PATCH", "/gigs/:id", async (ctx, p, req) => gigs.updateGigRecord(ctx, p.id, req.body), true);
-route("DELETE", "/gigs/:id", async (ctx, p) => gigs.deleteGig(ctx, p.id));
-route("POST", "/gigs/:id/restore", async (ctx, p) => gigs.restoreGig(ctx, p.id));
-route("POST", "/gigs/:id/expenses", async (ctx, p, req) => gigs.addExpense(ctx, p.id, req.body), true);
-route("POST", "/inquiries", async (ctx, _p, req) => gigs.createInquiryRecord(ctx, req.body), true);
-route("GET", "/availability", async (ctx, _p, req) => gigs.checkAvailability(ctx, {
-  date: one(req.query.date),
-  start: one(req.query.start),
-  end: one(req.query.end),
-  buffer_minutes: one(req.query.buffer_minutes) ?? 0,
-}));
+route("GET", "/gigs", (ctx, _p, req) => gigs.listGigs(ctx, query(req)));
+route("POST", "/gigs", (ctx, _p, req) => gigs.createGigRecord(ctx, req.body));
+route("GET", "/gigs/:id", (ctx, p) => gigs.getGig(ctx, p.id));
+route("PATCH", "/gigs/:id", (ctx, p, req) => gigs.updateGigRecord(ctx, p.id, req.body));
+route("DELETE", "/gigs/:id", (ctx, p) => gigs.deleteGig(ctx, p.id));
+route("POST", "/gigs/:id/restore", (ctx, p) => gigs.restoreGig(ctx, p.id));
+route("POST", "/gigs/:id/expenses", (ctx, p, req) => gigs.addExpense(ctx, p.id, req.body));
+route("POST", "/inquiries", (ctx, _p, req) => gigs.createInquiryRecord(ctx, req.body));
+route("GET", "/availability", (ctx, _p, req) => gigs.checkAvailability(ctx, query(req)));
 
-route("GET", "/packages", async (ctx, _p, req) =>
-  catalog.listPackages(ctx, { active: bool(req.query.active), event_type: one(req.query.event_type) }));
-route("POST", "/packages", async (ctx, _p, req) => catalog.createPackageRecord(ctx, req.body), true);
-route("PATCH", "/packages/:id", async (ctx, p, req) => catalog.updatePackageRecord(ctx, p.id, req.body), true);
-route("DELETE", "/packages/:id", async (ctx, p) => catalog.deletePackage(ctx, p.id));
+route("GET", "/packages", (ctx, _p, req) => catalog.listPackages(ctx, query(req)));
+route("POST", "/packages", (ctx, _p, req) => catalog.createPackageRecord(ctx, req.body));
+route("PATCH", "/packages/:id", (ctx, p, req) => catalog.updatePackageRecord(ctx, p.id, req.body));
+route("DELETE", "/packages/:id", (ctx, p) => catalog.deletePackage(ctx, p.id));
+route("POST", "/packages/:id/restore", (ctx, p) => catalog.restorePackage(ctx, p.id));
 
-route("POST", "/gigs/:id/quote", async (ctx, p, req) => catalog.quoteGig(ctx, p.id, req.body), true);
-route("POST", "/gigs/:id/quote/send", async (ctx, p, req) => billing.sendQuote(ctx, p.id, req.body), true);
-route("POST", "/gigs/:id/booking-bundle", async (ctx, p) => billing.prepareBookingBundle(ctx, p.id), true);
-route("POST", "/gigs/:id/booking-bundle/send", async (ctx, p, req) => billing.sendBookingBundle(ctx, p.id, req.body), true);
+route("POST", "/gigs/:id/quote", (ctx, p, req) => catalog.quoteGig(ctx, p.id, req.body));
+route("POST", "/gigs/:id/quote/send", (ctx, p, req) => billing.sendQuote(ctx, p.id, req.body));
+route("POST", "/gigs/:id/booking-bundle", (ctx, p) => billing.prepareBookingBundle(ctx, p.id));
+route("POST", "/gigs/:id/booking-bundle/send", (ctx, p, req) => billing.sendBookingBundle(ctx, p.id, req.body));
 
-route("GET", "/contracts", async (ctx, _p, req) => {
-  const q = page(req);
-  return billing.listContracts(ctx, {
-    status: one(req.query.status), client_id: one(req.query.client_id),
-    gig_id: one(req.query.gig_id), limit: q.limit, cursor: q.cursor,
-  });
-});
-route("POST", "/contracts", async (ctx, _p, req) => billing.createContractRecord(ctx, req.body), true);
-route("GET", "/contracts/:id", async (ctx, p) => billing.getContract(ctx, p.id));
-route("PATCH", "/contracts/:id", async (ctx, p, req) => billing.updateContractRecord(ctx, p.id, req.body), true);
-route("POST", "/contracts/:id/send", async (ctx, p, req) => billing.sendContract(ctx, p.id, req.body), true);
+route("GET", "/contracts", (ctx, _p, req) => billing.listContracts(ctx, query(req)));
+route("POST", "/contracts", (ctx, _p, req) => billing.createContractRecord(ctx, req.body));
+route("GET", "/contracts/:id", (ctx, p) => billing.getContract(ctx, p.id));
+route("PATCH", "/contracts/:id", (ctx, p, req) => billing.updateContractRecord(ctx, p.id, req.body));
+route("POST", "/contracts/:id/send", (ctx, p, req) => billing.sendContract(ctx, p.id, req.body));
 
-route("GET", "/invoices", async (ctx, _p, req) => {
-  const q = page(req);
-  return billing.listInvoices(ctx, {
-    status: one(req.query.status), client_id: one(req.query.client_id),
-    gig_id: one(req.query.gig_id), overdue: bool(req.query.overdue),
-    updated_since: q.updated_since, limit: q.limit, cursor: q.cursor,
-  });
-});
-route("POST", "/invoices", async (ctx, _p, req) => billing.createInvoiceRecord(ctx, req.body), true);
-route("GET", "/invoices/:id", async (ctx, p) => billing.getInvoice(ctx, p.id));
-route("PATCH", "/invoices/:id", async (ctx, p, req) => billing.updateInvoiceRecord(ctx, p.id, req.body), true);
-route("DELETE", "/invoices/:id", async (ctx, p) => billing.deleteInvoice(ctx, p.id));
-route("POST", "/invoices/:id/payments", async (ctx, p, req) => billing.addPayment(ctx, p.id, req.body), true);
-route("POST", "/invoices/:id/send", async (ctx, p, req) => billing.sendInvoice(ctx, p.id, req.body), true);
+route("GET", "/invoices", (ctx, _p, req) => billing.listInvoices(ctx, query(req)));
+route("POST", "/invoices", (ctx, _p, req) => billing.createInvoiceRecord(ctx, req.body));
+route("GET", "/invoices/:id", (ctx, p) => billing.getInvoice(ctx, p.id));
+route("PATCH", "/invoices/:id", (ctx, p, req) => billing.updateInvoiceRecord(ctx, p.id, req.body));
+route("DELETE", "/invoices/:id", (ctx, p) => billing.deleteInvoice(ctx, p.id));
+route("POST", "/invoices/:id/restore", (ctx, p) => billing.restoreInvoice(ctx, p.id));
+route("POST", "/invoices/:id/payments", (ctx, p, req) => billing.addPayment(ctx, p.id, req.body));
+route("POST", "/invoices/:id/send", (ctx, p, req) => billing.sendInvoice(ctx, p.id, req.body));
 
-route("GET", "/needs-attention", async (ctx, _p, req) => ops.needsAttention(ctx, {
-  severity: one(req.query.severity), kind: one(req.query.kind),
-  limit: one(req.query.limit) ? Number(one(req.query.limit)) : undefined,
-}));
-route("GET", "/follow-ups/due", async (ctx, _p, req) => ops.followUpsDue(ctx, { before: one(req.query.before) }));
-route("GET", "/communications", async (ctx, _p, req) => {
-  const q = page(req);
-  return clients.listCommunications(ctx, {
-    client_id: one(req.query.client_id), gig_id: one(req.query.gig_id),
-    since: one(req.query.since), limit: q.limit, cursor: q.cursor,
-  });
-});
-route("POST", "/communications", async (ctx, _p, req) => clients.logCommunication(ctx, req.body), true);
-route("GET", "/dashboard/summary", async ctx => ops.dashboardSummary(ctx));
-route("GET", "/audit-log", async (ctx, _p, req) => {
-  const q = page(req);
-  return ops.listAudit(ctx, {
-    since: one(req.query.since), resource: one(req.query.resource),
-    actor: one(req.query.actor), limit: q.limit, cursor: q.cursor,
-  });
-});
-route("GET", "/settings", async ctx => ops.getSettings(ctx));
-route("PATCH", "/settings", async (ctx, _p, req) => ops.patchSettings(ctx, req.body), true);
-route("GET", "/export", async ctx => ops.exportAccount(ctx));
+route("GET", "/needs-attention", (ctx, _p, req) => ops.needsAttention(ctx, query(req)));
+route("GET", "/follow-ups/due", (ctx, _p, req) => ops.followUpsDue(ctx, query(req)));
+route("GET", "/communications", (ctx, _p, req) => clients.listCommunications(ctx, query(req)));
+route("POST", "/communications", (ctx, _p, req) => clients.logCommunication(ctx, req.body));
+route("GET", "/dashboard/summary", ctx => ops.dashboardSummary(ctx));
+route("GET", "/audit-log", (ctx, _p, req) => ops.listAudit(ctx, query(req)));
+route("GET", "/settings", ctx => ops.getSettings(ctx));
+route("PATCH", "/settings", (ctx, _p, req) => ops.patchSettings(ctx, req.body));
+route("GET", "/export", ctx => ops.exportAccount(ctx));
 
-route("GET", "/webhooks", async ctx => webhooks.listSubscriptions(ctx));
-route("POST", "/webhooks", async (ctx, _p, req) => webhooks.createSubscription(ctx, req.body), true);
-route("DELETE", "/webhooks/:id", async (ctx, p) => webhooks.deleteSubscription(ctx, p.id));
-route("POST", "/webhooks/:id/test", async (ctx, p) => webhooks.sendTestEvent(ctx, p.id));
-route("GET", "/webhooks/deliveries", async ctx => webhooks.listRecentDeliveries(ctx));
+route("GET", "/templates", ctx => templates.listTemplates(ctx));
+route("PATCH", "/templates/:id", (ctx, p, req) => templates.updateTemplateRecord(ctx, p.id, req.body));
+route("POST", "/templates/:id/preview", (ctx, p, req) => templates.previewTemplateRecord(ctx, p.id, req.body));
+
+route("GET", "/webhooks", ctx => webhooks.listSubscriptions(ctx));
+route("POST", "/webhooks", (ctx, _p, req) => webhooks.createSubscription(ctx, req.body));
+route("DELETE", "/webhooks/:id", (ctx, p) => webhooks.deleteSubscription(ctx, p.id));
+route("POST", "/webhooks/:id/test", (ctx, p) => webhooks.sendTestEvent(ctx, p.id));
+route("GET", "/webhooks/deliveries", ctx => webhooks.listRecentDeliveries(ctx));
+
+/** Answers with 200: these act on, or read, something that exists. */
+const NOT_A_CREATION = /\/(send|restore|test|preview)$/;
 
 /* ---------------- matching ---------------- */
 
@@ -216,7 +146,7 @@ function match(method: string, path: string): { route: Route; params: Record<str
     const params: Record<string, string> = {};
     let ok = true;
     for (let i = 0; i < want.length; i++) {
-      if (want[i].startsWith(":")) params[want[i].slice(1)] = decodeURIComponent(parts[i]);
+      if (want[i].startsWith(":")) { try { params[want[i].slice(1)] = decodeURIComponent(parts[i]); } catch { ok = false; break; } }
       else if (want[i] !== parts[i]) { ok = false; break; }
     }
     if (ok) return { route: r, params };
@@ -235,6 +165,7 @@ export const listRoutes = () =>
 const WINDOW_MS = 60_000;
 const DEFAULT_LIMIT = 120;
 const buckets = new Map<string, number[]>();
+const MAX_BUCKETS = 5000;
 
 export function rateLimit(key: string, limit = DEFAULT_LIMIT, now = Date.now()): { ok: boolean; retryAfter: number; remaining: number } {
   const hits = (buckets.get(key) ?? []).filter(t => now - t < WINDOW_MS);
@@ -243,6 +174,7 @@ export function rateLimit(key: string, limit = DEFAULT_LIMIT, now = Date.now()):
     return { ok: false, retryAfter: Math.max(1, Math.ceil((WINDOW_MS - (now - oldest)) / 1000)), remaining: 0 };
   }
   hits.push(now);
+  if (buckets.size > MAX_BUCKETS) buckets.clear();   // bounded memory, whoever is calling
   buckets.set(key, hits);
   return { ok: true, retryAfter: 0, remaining: limit - hits.length };
 }
@@ -256,137 +188,154 @@ export interface HandleOptions {
   now?: () => Date;
   /** Called after a request commits, with the events it produced. */
   onEvents?: (uid: string, events: DomainEvent[]) => Promise<void>;
+  /** Told about failures nobody expected. The caller only sees a 500. */
+  onError?: (error: unknown, requestId: string) => void;
   rateLimitPerMinute?: number;
+  /** Offer the send/book tools over MCP. Off unless deliberately turned on. */
+  mcpSendTools?: boolean;
+  publicInquiries?: { uid?: string; botCheck?: BotCheck };
 }
+
+const PUBLIC_FORM = `${BASE_PATH}/public/inquiries`;
+export const MCP_PATH = `${BASE_PATH}/mcp`;
 
 export async function handle(req: ApiRequest, opts: HandleOptions): Promise<ApiResponse> {
   const requestId = newRequestId();
   const now = opts.now?.() ?? new Date();
+  const method = req.method.toUpperCase();
+  // No CORS header anywhere but on the public form: this is
+  // server-to-server, and a browser must not be able to call it.
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
     "X-Request-Id": requestId,
-    // Server-to-server: no browser should be able to call this with a
-    // user's cookies, so CORS is denied by not answering it at all.
-    "Vary": "Origin",
+  };
+  const fail = (e: unknown, extra: Record<string, string> = {}, log?: ApiResponse["log"]): ApiResponse => {
+    if (!(e instanceof ApiError) && !(e instanceof z.ZodError)) opts.onError?.(e, requestId);
+    return { ...error(e, { ...headers, ...extra }, requestId), log };
   };
 
-  const path = req.path.replace(/\/+$/, "") || "/";
+  // Behind …cloudfunctions.net/api the function's own name is stripped
+  // from the path; at its run.app address it is not. Both must work.
+  let path = req.path.replace(/\/+$/, "") || "/";
+  if (path === "/v1" || path.startsWith("/v1/")) path = `/api${path}`;
 
   // Public, unauthenticated.
   if (path === "/health" || path === `${BASE_PATH}/health`) {
-    return {
-      status: 200,
-      headers,
-      body: { status: "ok", version: API_VERSION, time: toInstant(now), base_path: BASE_PATH },
-    };
+    return { status: 200, headers, body: { status: "ok", version: API_VERSION, time: toInstant(now), base_path: BASE_PATH }, log: { route: "GET /health" } };
   }
   if (path === "/" || path === BASE_PATH) {
     return {
-      status: 200,
-      headers,
+      status: 200, headers, log: { route: "GET /" },
       body: {
         name: "DJ ClientFlow API",
         version: API_VERSION,
         base_path: BASE_PATH,
         docs: "docs/API.md and docs/openapi.yaml in the repository",
-        authentication: "Authorization: Bearer <key from Settings → API access>",
+        authentication: "Authorization: Bearer <key>, created with npm run api-key:create",
         routes: listRoutes(),
       },
     };
   }
+  if (path === PUBLIC_FORM) return publicForm(req, method, opts, { now, requestId, headers, fail });
 
-  if (!path.startsWith(BASE_PATH)) {
-    return error(new ApiError("not_found", `Nothing is served at ${req.path}. The API lives under ${BASE_PATH}.`), headers, requestId);
+  if (!path.startsWith(`${BASE_PATH}/`)) {
+    return fail(new ApiError("not_found", `Nothing is served there. The API lives under ${BASE_PATH}.`));
   }
 
-  const tail = path.slice(BASE_PATH.length) || "/";
-  const found = match(req.method.toUpperCase(), tail);
-  if (!found) {
-    const allowed = routes.filter(r => match(r.method, tail)).map(r => r.method);
-    if (allowed.length) {
-      return error(new ApiError("invalid_request", `${req.method} is not allowed on ${req.path}.`, { status: 405 }), { ...headers, Allow: allowed.join(", ") }, requestId);
-    }
-    return error(new ApiError("not_found", `No route for ${req.method} ${req.path}.`), headers, requestId);
+  const isMcp = path === MCP_PATH;
+  const tail = path.slice(BASE_PATH.length);
+  const found = isMcp ? null : match(method, tail);
+  if (!found && !(isMcp && method === "POST")) {
+    const allowed = isMcp ? ["POST"] : [...new Set(routes.filter(r => match(r.method, tail)?.route === r).map(r => r.method))];
+    return allowed.length
+      ? fail(new ApiError("invalid_request", `${method} is not allowed there.`, { status: 405 }), { Allow: allowed.join(", ") })
+      : fail(new ApiError("not_found", `No route for ${method} at that path.`));
   }
+  const name = isMcp ? "POST /mcp" : `${method} ${found!.route.pattern}`;
 
   let auth;
-  try {
-    auth = await authenticate(opts.store, req.headers.authorization ?? req.headers.Authorization);
-  } catch (e) {
-    return error(e, headers, requestId);
-  }
+  try { auth = await authenticate(opts.store, req.headers.authorization ?? req.headers.Authorization); }
+  catch (e) { return fail(e, {}, { route: name }); }
+  const log = { route: name, actor: auth.actor, keyName: auth.keyName };
 
-  const limited = rateLimit(auth.hash, opts.rateLimitPerMinute ?? DEFAULT_LIMIT, now.getTime());
-  headers["X-RateLimit-Limit"] = String(opts.rateLimitPerMinute ?? DEFAULT_LIMIT);
+  const ceiling = opts.rateLimitPerMinute ?? DEFAULT_LIMIT;
+  const limited = rateLimit(auth.hash, ceiling, now.getTime());
+  headers["X-RateLimit-Limit"] = String(ceiling);
   headers["X-RateLimit-Remaining"] = String(limited.remaining);
   if (!limited.ok) {
-    return error(
-      new ApiError("rate_limited", "Too many requests. Slow down."),
-      { ...headers, "Retry-After": String(limited.retryAfter) },
-      requestId,
-    );
+    return fail(new ApiError("rate_limited", "Too many requests. Slow down."), { "Retry-After": String(limited.retryAfter) }, log);
   }
+  const touched = touchKey(opts.store, auth.hash, now);
 
-  void touchKey(opts.store, auth.hash, now);
-
-  const ctx: Ctx = {
-    uid: auth.uid,
-    actor: auth.actor,
-    keyName: auth.keyName,
-    scopes: auth.scopes,
-    store: opts.store,
-    now,
-    requestId,
-    events: [],
+  const announce = async (events: DomainEvent[]) => {
+    if (!events.length || !opts.onEvents) return;
+    // A webhook must never fail the request that caused it.
+    try { await opts.onEvents(auth.uid, events); } catch (e) { opts.onError?.(e, requestId); }
   };
 
-  /* --- idempotency --- */
-  const idemKey = req.headers["idempotency-key"] ?? req.headers["Idempotency-Key"];
-  const bodyHash = createHash("sha256").update(JSON.stringify(req.body ?? null)).digest("hex");
-
-  if (idemKey && found.route.idempotent) {
-    const seen = await opts.store.getIdempotency(auth.uid, idemKey);
-    if (seen) {
-      if (seen.route !== `${req.method} ${tail}` || seen.bodyHash !== bodyHash) {
-        return error(
-          new ApiError("conflict", "That Idempotency-Key was already used with a different request.", {
-            meta: { original_route: seen.route },
-          }),
-          headers, requestId,
-        );
-      }
-      return {
-        status: seen.status,
-        headers: { ...headers, "Idempotent-Replay": "true" },
-        body: seen.response,
-      };
+  try {
+    if (isMcp) {
+      const reply = await handleRpc(req.body as JsonRpcRequest, {
+        store: opts.store, auth, now: () => now, enableSendTools: opts.mcpSendTools, onEvents: announce, onError: opts.onError,
+      });
+      // A notification gets an acknowledgement and no body.
+      return { status: reply ? 200 : 202, headers, body: reply ?? undefined, log };
     }
+
+    const key = req.headers["idempotency-key"] ?? req.headers["Idempotency-Key"];
+    if (key && key.length > 200) throw new ApiError("invalid_request", "That Idempotency-Key is too long.");
+    const out = await execute({
+      store: opts.store, auth, now, requestId,
+      idempotency: key && (method === "POST" || method === "PATCH") ? { key, route: `${method} ${tail}`, body: req.body ?? null } : undefined,
+    }, async ctx => {
+      const result = await found!.route.handler(ctx, found!.params, req);
+      return { status: method === "POST" && !NOT_A_CREATION.test(tail) ? 201 : 200, body: shapeBody(result, ctx.ignored) };
+    });
+    await announce(out.events);
+    return { status: out.status, headers: out.replayed ? { ...headers, "Idempotent-Replay": "true" } : headers, body: out.body, log };
+  } catch (e) {
+    return fail(e, {}, log);
+  } finally {
+    await touched;
   }
+}
+
+/** The website form: the only route a browser may call, and only from the site. */
+async function publicForm(
+  req: ApiRequest, method: string, opts: HandleOptions,
+  c: { now: Date; requestId: string; headers: Record<string, string>; fail: (e: unknown, extra?: Record<string, string>, log?: ApiResponse["log"]) => ApiResponse },
+): Promise<ApiResponse> {
+  const log = { route: "POST /public/inquiries" };
+  const cors = {
+    "Access-Control-Allow-Origin": new URL(siteUrl()).origin,
+    "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Vary": "Origin",
+  };
+  if (method === "OPTIONS") return { status: 204, headers: { ...c.headers, ...cors }, body: undefined, log };
+  if (method !== "POST") return c.fail(new ApiError("invalid_request", `${method} is not allowed there.`, { status: 405 }), { ...cors, Allow: "POST" }, log);
+
+  // Five a minute from one address, and thirty a minute from everyone.
+  const mine = rateLimit(`form:${req.ip ?? "unknown"}`, 5, c.now.getTime());
+  const all = mine.ok ? rateLimit("form:*", 30, c.now.getTime()) : mine;
+  if (!all.ok) return c.fail(new ApiError("rate_limited", "Too many requests. Try again in a minute."), { ...cors, "Retry-After": String(all.retryAfter) }, log);
 
   try {
-    const result = await found.route.handler(ctx, found.params, req);
-    const status = req.method === "POST" && !/\/(send|restore|test)$/.test(tail) ? 201 : 200;
-    const body = shapeBody(result);
-
-    if (idemKey && found.route.idempotent) {
-      await opts.store.putIdempotency(
-        newIdempotencyRecord(auth.uid, idemKey, `${req.method} ${tail}`, bodyHash, status, body),
-      );
+    const events = await submitPublicInquiry({
+      store: opts.store, uid: opts.publicInquiries?.uid, botCheck: opts.publicInquiries?.botCheck,
+      now: c.now, requestId: c.requestId, ip: req.ip,
+    }, req.body);
+    if (events.length && opts.onEvents) {
+      try { await opts.onEvents(opts.publicInquiries!.uid!, events); } catch (e) { opts.onError?.(e, c.requestId); }
     }
-
-    if (ctx.events.length && opts.onEvents) {
-      try { await opts.onEvents(auth.uid, ctx.events); }
-      catch { /* a webhook must never fail the request that caused it */ }
-    }
-
-    return { status, body, headers };
+    return { status: 202, headers: { ...c.headers, ...cors }, body: THANKS, log };
   } catch (e) {
-    return error(e, headers, requestId);
+    return c.fail(e, cors, log);
   }
 }
 
 /** Lists come back as { data, next_cursor }; everything else as-is. */
-function shapeBody(result: unknown): unknown {
+export function shapeBody(result: unknown, ignored: string[] = []): unknown {
+  if (ignored.length && result && typeof result === "object") result = { ...result, ignored_fields: ignored };
   if (result && typeof result === "object" && "nextCursor" in result && "data" in result) {
     const { data, nextCursor, ...rest } = result as Record<string, unknown>;
     return { data, next_cursor: nextCursor ?? null, ...rest };

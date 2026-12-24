@@ -183,7 +183,9 @@ test("quote: a discount always needs approval", () => {
   const q = buildQuote([{ packageId: "pk-djmc" }], packages, {}, { discountCents: toCents(100) });
   assert.equal(q.needsApproval, true);
   assert.match(q.reasons.join(" "), /discount of \$100\.00/);
-  assert.equal(toDollars(q.subtotalCents), 400);
+  assert.equal(toDollars(q.subtotalCents), 500);
+  assert.equal(toDollars(q.totalCents), 400);
+  assert.equal(toDollars(q.depositCents), 100, "25% of what is actually owed");
 });
 
 test("quote: a flat deposit setting flows through to the quote", () => {

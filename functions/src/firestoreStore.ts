@@ -4,10 +4,11 @@
    read-modify-write and every one of them runs inside a transaction:
    without that, two writes a second apart silently lose one of them. */
 
-import type { Firestore, Transaction } from "firebase-admin/firestore";
-import { FieldValue } from "firebase-admin/firestore";
+import type { CollectionReference, Firestore, Query, Transaction } from "firebase-admin/firestore";
+import { createHash } from "node:crypto";
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { ApiError } from "./errors";
-import { paginate, type ListPage, type Store } from "./store";
+import type { Batch, CommitResult, ListPage, Store, VersionedAccount } from "./store";
 import type {
   Account, ApiKeyRecord, AuditEntry, Communication, IdempotencyRecord,
   WebhookDelivery, WebhookSubscription,
@@ -46,6 +47,21 @@ export function stripUndefined<T>(value: T): T {
   return value;
 }
 
+const ACCOUNT_LIMIT = 950_000;
+const versionOf = (t?: Timestamp) => (t ? `${t.seconds}.${t.nanoseconds}` : "none");
+const idempotencyId = (uid: string, key: string) => createHash("sha256").update(`${uid}\n${key}`).digest("hex");
+
+/** This API understands the one-document layout (`schema: 2`). If the app
+    ever moves to another, stop loudly rather than write into lists that
+    nothing reads any more. */
+function assertSupported(account: Account) {
+  if (Number(account.schema ?? 2) > 2) {
+    throw new ApiError("unprocessable",
+      "This account uses a newer storage layout than this API understands. Nothing was written; the API needs updating first.",
+      { meta: { code_detail: "unsupported_schema", schema: account.schema } });
+  }
+}
+
 export class FirestoreStore implements Store {
   constructor(private db: Firestore) {}
 
@@ -57,6 +73,55 @@ export class FirestoreStore implements Store {
     return snap.exists ? (snap.data() as Account) : null;
   }
 
+  async readVersioned(uid: string): Promise<VersionedAccount | null> {
+    const snap = await this.accountRef(uid).get();
+    if (!snap.exists) return null;
+    const account = snap.data() as Account;
+    assertSupported(account);
+    delete account.updatedAt;       // a Firestore Timestamp; rewritten on commit
+    return { account, version: versionOf(snap.updateTime) };
+  }
+
+  async commit(uid: string, batch: Batch): Promise<CommitResult> {
+    const accountRef = this.accountRef(uid);
+    const idemRef = batch.idempotency && this.db.collection(IDEMPOTENCY).doc(idempotencyId(uid, batch.idempotency.key));
+
+    return this.db.runTransaction(async (tx: Transaction): Promise<CommitResult> => {
+      // Every read comes before any write, as Firestore requires.
+      if (idemRef) {
+        const seen = await tx.get(idemRef);
+        const record = seen.exists ? (seen.data() as IdempotencyRecord) : null;
+        if (record && Date.parse(record.expiresAt) >= Date.now()) return { ok: false, reason: "replay", record };
+      }
+      if (batch.account) {
+        const snap = await tx.get(accountRef);
+        if (versionOf(snap.updateTime) !== batch.account.baseVersion) return { ok: false, reason: "stale" };
+        const value = stripUndefined(batch.account.value);
+        if (Buffer.byteLength(JSON.stringify(value)) > ACCOUNT_LIMIT) {
+          throw new ApiError("unprocessable", "The account is too close to Firestore's 1 MB limit to save more. Nothing was written.");
+        }
+        tx.set(accountRef, { ...value, deviceId: API_DEVICE_ID, updatedAt: FieldValue.serverTimestamp() });
+      }
+      for (const e of batch.audit) tx.create(this.sub(uid, "audit").doc(e.id), stripUndefined(e));
+      for (const c of batch.communications) tx.set(this.sub(uid, "communications").doc(c.id), stripUndefined(c));
+      for (const w of batch.webhooks.put) tx.set(this.sub(uid, "webhooks").doc(w.id), stripUndefined(w));
+      for (const id of batch.webhooks.remove) tx.delete(this.sub(uid, "webhooks").doc(id));
+      for (const d of batch.publicDocs) {
+        const body = { ...stripUndefined(d.body), updatedAt: FieldValue.serverTimestamp(), updatedAtMs: Date.now() };
+        const ref = this.db.collection(d.collection).doc(d.id);
+        if (d.merge) tx.set(ref, body, { merge: true }); else tx.set(ref, body);
+      }
+      if (idemRef && batch.idempotency) {
+        tx.set(idemRef, {
+          ...stripUndefined(batch.idempotency),
+          // Firestore's TTL policy needs a real timestamp to delete by.
+          expireAt: Timestamp.fromMillis(Date.parse(batch.idempotency.expiresAt)),
+        });
+      }
+      return { ok: true };
+    });
+  }
+
   async updateAccount<T>(uid: string, mutate: (account: Account) => T): Promise<T> {
     const ref = this.accountRef(uid);
     return this.db.runTransaction(async (tx: Transaction) => {
@@ -65,6 +130,7 @@ export class FirestoreStore implements Store {
         throw new ApiError("not_found", "That key's account has no data yet. Sign in to the app once to create it.");
       }
       const account = snap.data() as Account;
+      assertSupported(account);
       // If `mutate` throws, the transaction is abandoned and nothing
       // is written — which is what makes a half-failed request safe.
       const result = mutate(account);
@@ -102,15 +168,10 @@ export class FirestoreStore implements Store {
   /* ---------------- idempotency ---------------- */
 
   async getIdempotency(uid: string, key: string): Promise<IdempotencyRecord | null> {
-    const snap = await this.db.collection(IDEMPOTENCY).doc(`${uid}__${key}`).get();
+    const snap = await this.db.collection(IDEMPOTENCY).doc(idempotencyId(uid, key)).get();
     if (!snap.exists) return null;
     const rec = snap.data() as IdempotencyRecord;
-    if (Date.parse(rec.expiresAt) < Date.now()) return null;
-    return rec;
-  }
-
-  async putIdempotency(record: IdempotencyRecord): Promise<void> {
-    await this.db.collection(IDEMPOTENCY).doc(`${record.uid}__${record.key}`).set(stripUndefined(record));
+    return Date.parse(rec.expiresAt) < Date.now() ? null : rec;
   }
 
   /* ---------------- append-only logs ---------------- */
@@ -120,13 +181,11 @@ export class FirestoreStore implements Store {
   }
 
   async listAudit(uid: string, opts: { since?: string; resource?: string; actor?: string; limit: number; cursor?: string }): Promise<ListPage<AuditEntry>> {
-    let q = this.sub(uid, "audit").orderBy("at", "desc").limit(Math.min(opts.limit * 4 + 50, 500));
+    let q = this.sub(uid, "audit").orderBy("at", "desc");
     if (opts.since) q = q.where("at", ">=", opts.since);
     if (opts.resource) q = q.where("resource", "==", opts.resource);
     if (opts.actor) q = q.where("actor", "==", opts.actor);
-    const snap = await q.get();
-    const rows = snap.docs.map(d => d.data() as AuditEntry);
-    return paginate(rows, e => e.id, opts.limit, opts.cursor);
+    return this.page<AuditEntry>(q, this.sub(uid, "audit"), opts);
   }
 
   async putCommunication(uid: string, comm: Communication): Promise<void> {
@@ -134,13 +193,26 @@ export class FirestoreStore implements Store {
   }
 
   async listCommunications(uid: string, opts: { clientId?: string; gigId?: string; since?: string; limit: number; cursor?: string }): Promise<ListPage<Communication>> {
-    let q = this.sub(uid, "communications").orderBy("occurredAt", "desc").limit(Math.min(opts.limit * 4 + 50, 500));
+    let q = this.sub(uid, "communications").orderBy("occurredAt", "desc");
     if (opts.clientId) q = q.where("clientId", "==", opts.clientId);
     if (opts.gigId) q = q.where("gigId", "==", opts.gigId);
     if (opts.since) q = q.where("occurredAt", ">=", opts.since);
-    const snap = await q.get();
-    const rows = snap.docs.map(d => d.data() as Communication);
-    return paginate(rows, c => c.id, opts.limit, opts.cursor);
+    return this.page<Communication>(q, this.sub(uid, "communications"), opts);
+  }
+
+  /** A real Firestore cursor, so paging works however long the log is. */
+  private async page<T extends { id: string }>(
+    query: Query, collection: CollectionReference, opts: { limit: number; cursor?: string },
+  ): Promise<ListPage<T>> {
+    let q = query;
+    if (opts.cursor) {
+      const last = /^[\w-]{1,100}$/.test(opts.cursor) ? await collection.doc(opts.cursor).get() : null;
+      if (!last?.exists) throw new ApiError("invalid_request", "That cursor is no longer valid; start again without one.");
+      q = q.startAfter(last);
+    }
+    const rows = (await q.limit(opts.limit + 1).get()).docs.map(d => d.data() as T);
+    const data = rows.slice(0, opts.limit);
+    return { data, nextCursor: rows.length > opts.limit ? data[data.length - 1].id : null };
   }
 
   /* ---------------- webhooks ---------------- */
@@ -157,6 +229,21 @@ export class FirestoreStore implements Store {
   }
   async putDelivery(uid: string, delivery: WebhookDelivery): Promise<void> {
     await this.sub(uid, "webhookDeliveries").doc(delivery.id).set(stripUndefined(delivery));
+  }
+  async claimDelivery(uid: string, delivery: WebhookDelivery): Promise<boolean> {
+    try {
+      await this.sub(uid, "webhookDeliveries").doc(delivery.id).create(stripUndefined(delivery));
+      return true;
+    } catch (e) {
+      if ((e as { code?: number }).code === 6) return false;   // ALREADY_EXISTS
+      throw e;
+    }
+  }
+  async dueDeliveries(now: string, limit: number) {
+    const snap = await this.db.collectionGroup("webhookDeliveries")
+      .where("status", "==", "pending").where("nextAttemptAt", "<=", now)
+      .orderBy("nextAttemptAt").limit(limit).get();
+    return snap.docs.map(d => ({ uid: d.ref.parent.parent!.id, delivery: d.data() as WebhookDelivery }));
   }
   async listDeliveries(uid: string, opts: { limit: number }): Promise<WebhookDelivery[]> {
     const snap = await this.sub(uid, "webhookDeliveries")

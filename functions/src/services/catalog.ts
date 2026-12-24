@@ -1,17 +1,18 @@
 import { notFound, unprocessable } from "../errors";
 import { newRecordId } from "../ids";
-import { toDollars } from "../money";
-import { buildQuote, depositRule, describeDeposit } from "../domain";
-import { createPackage, updatePackage, buildQuoteInput } from "../schemas";
-import { packageOut, gigOut } from "../shape";
+import { toCents, toDollars } from "../money";
+import { buildQuote, depositRule, describeDeposit, refreshGigApproval } from "../domain";
+import { createPackage, updatePackage, buildQuoteInput, packagesQuery } from "../schemas";
+import { packageOut, gigOut, quoteLineOut } from "../shape";
 import { toInstant } from "../time";
-import type { Package, QuoteLine } from "../types";
-import { audit, asRecord, changedFields, live, loadAccount, requireScope, today, type Ctx } from "./context";
+import type { Package } from "../types";
+import { audit, asRecord, changedFields, live, loadAccount, parseBody, requireScope, today, type Ctx } from "./context";
 
 /* ---------------- the rate card ---------------- */
 
-export async function listPackages(ctx: Ctx, q: { active?: boolean; event_type?: string }) {
+export async function listPackages(ctx: Ctx, query: unknown) {
   requireScope(ctx, "read");
+  const q = packagesQuery.parse(query);
   const account = await loadAccount(ctx);
   let rows = live(account.packages);
   if (q.active !== undefined) rows = rows.filter(p => (p.active !== false) === q.active);
@@ -29,7 +30,7 @@ export async function listPackages(ctx: Ctx, q: { active?: boolean; event_type?:
 
 export async function createPackageRecord(ctx: Ctx, body: unknown) {
   requireScope(ctx, "admin");
-  const input = createPackage.parse(body);
+  const input = parseBody(ctx, createPackage, body);
 
   const pkg = await ctx.store.updateAccount(ctx.uid, account => {
     const status = input.pricing_status
@@ -44,7 +45,7 @@ export async function createPackageRecord(ctx: Ctx, body: unknown) {
       qty: input.qty ?? 1,
       price: status === "set" ? input.price ?? 0 : null,
       pricingStatus: status,
-      isIncluded: !!input.is_included,
+      isIncluded: status === "included",
       includedInPackageId: input.included_in_package_id,
       standalonePrice: input.standalone_price ?? null,
       eventTypes: input.event_types ?? [],
@@ -64,7 +65,7 @@ export async function createPackageRecord(ctx: Ctx, body: unknown) {
 
 export async function updatePackageRecord(ctx: Ctx, id: string, body: unknown) {
   requireScope(ctx, "admin");
-  const input = updatePackage.parse(body);
+  const input = parseBody(ctx, updatePackage, body);
 
   const out = await ctx.store.updateAccount(ctx.uid, account => {
     const pkg = live(account.packages).find(p => p.id === id);
@@ -88,6 +89,11 @@ export async function updatePackageRecord(ctx: Ctx, id: string, body: unknown) {
     if (input.pricing_status !== undefined) {
       pkg.pricingStatus = input.pricing_status;
       if (input.pricing_status === "tbd") pkg.price = null;
+    }
+    if (input.pricing_status !== undefined && input.is_included === undefined) pkg.isIncluded = input.pricing_status === "included";
+    else if (input.is_included) pkg.pricingStatus = "included";
+    if (pkg.pricingStatus === "set" && (pkg.price === "" || pkg.price == null)) {
+      throw unprocessable('pricing_status "set" needs a price.');
     }
     pkg.updatedAt = toInstant(ctx.now);
     return { pkg, before };
@@ -120,66 +126,57 @@ export async function deletePackage(ctx: Ctx, id: string) {
 
 export async function quoteGig(ctx: Ctx, gigId: string, body: unknown) {
   requireScope(ctx, "write");
-  const input = buildQuoteInput.parse(body);
-  const account = await loadAccount(ctx);
+  const input = parseBody(ctx, buildQuoteInput, body);
 
-  const gig = live(account.events).find(g => g.id === gigId);
-  if (!gig) throw notFound("Gig");
-
-  const quote = buildQuote(
-    input.lines.map(l => ({
-      packageId: l.package_id,
-      name: l.name,
-      qty: l.qty,
-      unitPrice: l.unit_price ?? undefined,
-      isIncluded: l.is_included,
-    })),
-    live(account.packages),
-    account.settings,
-    {
-      discountCents: input.discount != null ? Math.round(input.discount * 100) : 0,
-      nonstandardTerms: input.nonstandard_terms,
-    },
-  );
-
-  const saved = await ctx.store.updateAccount(ctx.uid, acc => {
+  const { saved, quote, account } = await ctx.store.updateAccount(ctx.uid, acc => {
     const g = live(acc.events).find(x => x.id === gigId);
     if (!g) throw notFound("Gig");
-    g.quoteLines = quote.lines as QuoteLine[];
-    g.quoteAmount = toDollars(quote.subtotalCents);
+    if (g.status === "completed" || g.status === "cancelled") throw unprocessable(`That gig is ${g.status} and cannot be quoted.`);
+
+    const q = buildQuote(
+      input.lines.map(l => ({
+        packageId: l.package_id, name: l.name, qty: l.qty,
+        unitPrice: l.unit_price ?? undefined, isIncluded: l.is_included,
+      })),
+      live(acc.packages), acc.settings ?? {},
+      { discountCents: toCents(input.discount ?? 0), nonstandardTerms: input.nonstandard_terms },
+    );
+    if (q.totalCents < 0) throw unprocessable("That discount is more than the quote.");
+
+    const total = toDollars(q.totalCents);
+    // The gig's fee follows the quote, unless it was set by hand to
+    // something else — in which case the mismatch is flagged.
+    if (g.fee === "" || g.fee == null || (g.quoteAmount != null && Number(g.fee) === g.quoteAmount)) g.fee = total;
+    g.quoteLines = q.lines;
+    g.quoteAmount = total;
+    g.quoteDiscount = toDollars(q.discountCents);
+    g.quoteTaxRate = Number(acc.settings?.taxRate) || 0;
+    g.depositAmount = toDollars(q.depositCents);
+    g.quoteReasons = q.reasons;
+    // A new price has not been sent, and must not appear on a link the
+    // client already has: that page goes dark until this one is sent.
     g.quoteStatus = "draft";
-    g.depositAmount = toDollars(quote.depositCents);
-    g.needsApproval = quote.needsApproval;
-    g.needsApprovalReasons = quote.reasons;
-    // The gig's own fee follows the quote unless it was set by hand to
-    // something else; the app shows this figure everywhere.
-    if (g.fee === "" || g.fee == null) g.fee = toDollars(quote.subtotalCents);
+    delete g.quoteSentAt;
+    if (g.quoteShare && !g.quoteShare.revokedAt) g.quoteShare.revokedAt = toInstant(ctx.now);
+    refreshGigApproval(g, live(acc.packages));
     g.updatedAt = toInstant(ctx.now);
-    return g;
+    return { saved: g, quote: q, account: acc };
   });
 
   await audit(ctx, "quote", "gig", gigId, {
     fields: ["quoteLines", "quoteAmount", "needsApproval"],
-    after: { subtotal: toDollars(quote.subtotalCents), needs_approval: quote.needsApproval },
+    after: { total: toDollars(quote.totalCents), needs_approval: quote.needsApproval },
   });
 
   const rule = depositRule(account.settings);
   return {
     gig: gigOut(saved, account, today(ctx)),
     quote: {
-      lines: quote.lines.map(l => ({
-        package_id: l.packageId ?? null,
-        name: l.name,
-        qty: l.qty,
-        unit_price: l.unitPrice,
-        is_included: l.isIncluded,
-        included_in_package_id: l.includedInPackageId ?? null,
-        pricing_status: l.pricingStatus,
-        amount: l.amount,
-        display_amount: l.isIncluded ? "Included" : l.pricingStatus === "tbd" ? "TBD" : undefined,
-      })),
+      lines: quote.lines.map(quoteLineOut),
       subtotal: toDollars(quote.subtotalCents),
-      discount: input.discount ?? 0,
+      discount: toDollars(quote.discountCents),
+      tax: toDollars(quote.taxCents),
+      total: toDollars(quote.totalCents),
       deposit_rule: { type: rule.type, value: rule.value, described: describeDeposit(rule) },
       deposit_due: toDollars(quote.depositCents),
       balance: toDollars(quote.balanceCents),
@@ -187,4 +184,17 @@ export async function quoteGig(ctx: Ctx, gigId: string, body: unknown) {
       needs_approval_reasons: quote.reasons,
     },
   };
+}
+
+export async function restorePackage(ctx: Ctx, id: string) {
+  requireScope(ctx, "admin");
+  const pkg = await ctx.store.updateAccount(ctx.uid, account => {
+    const p = (account.packages ?? []).find(x => x.id === id);
+    if (!p) throw notFound("Package");
+    delete p.deletedAt;
+    p.updatedAt = toInstant(ctx.now);
+    return p;
+  });
+  await audit(ctx, "restore", "package", id);
+  return { package: packageOut(pkg) };
 }

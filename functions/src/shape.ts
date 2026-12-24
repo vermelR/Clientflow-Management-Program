@@ -4,14 +4,15 @@
    nowhere else. */
 
 import {
-  depositRule, gigDays, invoiceBalanceCents, invoicePaidCents, invoiceStatus,
+  depositRule, gigDays, isIncludedItem, packageStatus, invoiceBalanceCents, invoicePaidCents, invoiceStatus,
   invoiceSubtotalCents, invoiceTaxCents, invoiceTotalCents, itemAmountCents,
   depositCents,
 } from "./domain";
 import { toCents, toDollars } from "./money";
+import { contractLink, quoteLink } from "./documents";
 import type { LocalDate } from "./time";
 import type {
-  Account, Client, Communication, Contract, Gig, Invoice, InvoiceItem, Package,
+  Account, Client, Communication, Contract, Gig, Invoice, InvoiceItem, Package, QuoteLine,
 } from "./types";
 
 const money = (cents: number) => toDollars(cents);
@@ -56,6 +57,8 @@ export function gigOut(g: Gig, account?: Account, today?: LocalDate) {
     type: g.type ?? "",
     status: g.status,
     date: g.date,
+    // True when nobody has given a date yet and `date` is a placeholder.
+    date_tbd: !!g.dateTbd,
     end_date: g.endDate ?? null,
     start_time: g.startTime ?? null,
     end_time: g.endTime ?? null,
@@ -89,7 +92,9 @@ export function gigOut(g: Gig, account?: Account, today?: LocalDate) {
     channel_handle: g.channelHandle ?? "",
     quote_sent_at: g.quoteSentAt ?? null,
     quote_status: g.quoteStatus ?? "none",
-    quote_lines: g.quoteLines ?? [],
+    quote_lines: (g.quoteLines ?? []).map(quoteLineOut),
+    quote_discount: g.quoteDiscount ?? 0,
+    quote_link: quoteLink(g.quoteShare),
     hold_expires_at: g.holdExpiresAt ?? null,
     decision_deadline: g.decisionDeadline ?? null,
     last_contact_at: g.lastContactAt ?? null,
@@ -103,23 +108,37 @@ export function gigOut(g: Gig, account?: Account, today?: LocalDate) {
     needs_approval_reasons: g.needsApprovalReasons ?? [],
     approved_by: g.approvedBy ?? null,
     invoice_ids: invoices.map(i => i.id),
-    created_at: g.inquiryReceivedAt ?? null,
+    created_at: g.createdAt ?? g.inquiryReceivedAt ?? null,
     updated_at: g.updatedAt ?? null,
     deleted_at: g.deletedAt ?? null,
     ...(today ? { is_upcoming: (g.endDate && g.endDate > g.date ? g.endDate : g.date) >= today } : {}),
   };
 }
 
+export const quoteLineOut = (l: QuoteLine) => ({
+  package_id: l.packageId ?? null,
+  name: l.name,
+  qty: l.qty,
+  unit_price: l.isIncluded ? null : l.unitPrice,
+  amount: l.amount,
+  is_included: l.isIncluded,
+  included_in_package_id: l.includedInPackageId ?? null,
+  pricing_status: l.pricingStatus,
+  display_price: l.isIncluded ? "Included" : l.pricingStatus === "tbd" ? "TBD" : undefined,
+});
+
 export function itemOut(it: InvoiceItem) {
+  const included = isIncludedItem(it);
   return {
+    package_id: it.packageId ?? null,
     name: it.name ?? "",
     qty: Number(it.qty) || 1,
     // An included item is shown as included, never as $0 — see api-audit §5.
-    is_included: !!it.comp,
-    unit_price: it.comp ? null : Number(it.price) || 0,
+    is_included: included,
+    unit_price: included ? null : Number(it.price) || 0,
     amount: money(itemAmountCents(it)),
-    display_price: it.comp ? "Included" : undefined,
-    display_amount: it.comp ? "Included" : undefined,
+    display_price: included ? "Included" : undefined,
+    display_amount: included ? "Included" : undefined,
     included_in_package_id: it.includedInPackageId ?? null,
     includes: (it.details ?? []).map(d => ({ name: d.name, qty: Number(d.qty) || 1 })),
   };
@@ -144,7 +163,9 @@ export function invoiceOut(inv: Invoice, today: LocalDate, settings = {}) {
     total: money(totalCents),
     paid: money(invoicePaidCents(inv)),
     balance: money(invoiceBalanceCents(inv)),
-    deposit_due: money(depositCents(totalCents, rule)),
+    // What was agreed when it was raised. Older invoices never recorded
+    // one, so theirs is worked out only while they are still drafts.
+    deposit_due: inv.depositDue ?? (inv.status === "draft" ? money(depositCents(totalCents, rule)) : null),
     groups: (inv.groups ?? []).map(g => ({ name: g.name, items: (g.items ?? []).map(itemOut) })),
     items: (inv.groups ?? []).flatMap(g => (g.items ?? []).map(it => ({ section: g.name, ...itemOut(it) }))),
     discounts: (inv.discounts ?? []).map(d => ({ name: d.name, amount: Number(d.amount) || 0 })),
@@ -154,11 +175,11 @@ export function invoiceOut(inv: Invoice, today: LocalDate, settings = {}) {
     })),
     notes: inv.notes ?? "",
     is_uploaded_pdf: inv.kind === "uploaded",
-    share_url_id: inv.share?.id ?? null,
+    link: quoteLink(inv.share),
     send_requested_at: inv.sendRequestedAt ?? null,
     needs_approval: !!inv.needsApproval,
     needs_approval_reasons: inv.needsApprovalReasons ?? [],
-    created_at: inv.issueDate ?? null,
+    created_at: inv.createdAt ?? inv.issueDate ?? null,
     updated_at: inv.updatedAt ?? null,
     deleted_at: inv.deletedAt ?? null,
   };
@@ -195,10 +216,10 @@ export function contractOut(ct: Contract) {
       hotel_required: !!ct.terms?.hotelRequired,
     },
     sections: (ct.sections ?? []).map(s => ({ heading: s.heading, body: s.body })),
-    share_url_id: ct.share?.id ?? null,
+    link: contractLink(ct.share),
     needs_approval: !!ct.needsApproval,
     needs_approval_reasons: ct.needsApprovalReasons ?? [],
-    created_at: ct.date ?? null,
+    created_at: ct.createdAt ?? ct.date ?? null,
     updated_at: ct.updatedAt ?? null,
     deleted_at: ct.deletedAt ?? null,
   };
@@ -206,7 +227,7 @@ export function contractOut(ct: Contract) {
 
 export function packageOut(p: Package) {
   const priced = !(p.price === "" || p.price == null);
-  const status = p.pricingStatus ?? (p.isIncluded ? "included" : priced ? "set" : "tbd");
+  const status = packageStatus(p);
   return {
     id: p.id,
     name: p.name ?? "",
@@ -215,7 +236,7 @@ export function packageOut(p: Package) {
     price: status === "set" && priced ? Number(p.price) : null,
     pricing_status: status,
     display_price: status === "included" ? "Included" : status === "tbd" ? "TBD" : undefined,
-    is_included: !!p.isIncluded,
+    is_included: status === "included",
     included_in_package_id: p.includedInPackageId ?? null,
     standalone_price: p.standalonePrice ?? null,
     event_types: p.eventTypes ?? [],

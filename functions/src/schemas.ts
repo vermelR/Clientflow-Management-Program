@@ -7,11 +7,14 @@
    can see it happened. (Documented in docs/API.md.) */
 
 import { z } from "zod";
-import { HHMM, ISO_DATE, isLocalDate } from "./time";
+import { HHMM, ISO_DATE, dateProblem, isLocalDate } from "./time";
 
 export const localDate = z.string().regex(ISO_DATE, "must be YYYY-MM-DD").refine(isLocalDate, "not a real date");
 export const hhmm = z.string().regex(HHMM, "must be HH:MM (24-hour)");
-export const instant = z.string().refine(s => !Number.isNaN(Date.parse(s)), "must be an ISO 8601 timestamp");
+/** Accepted with any offset, stored as UTC. A timestamp without an offset
+    is refused: guessing whose clock it was on is how things slide a day. */
+export const instant = z.iso.datetime({ offset: true, error: "must be an ISO 8601 timestamp with an offset, like 2027-06-14T18:00:00-04:00" })
+  .transform(s => new Date(s).toISOString());
 
 // Deliberately permissive: real addresses are stranger than most regexes
 // allow, and the cost of rejecting a client's real email is high.
@@ -71,7 +74,7 @@ const scheduleRow = z.object({
   venue: shortText.optional(),
 });
 
-const expense = z.object({
+export const createExpense = z.object({
   category: shortText.optional(),
   name: shortText.optional(),
   amount: money,
@@ -93,7 +96,7 @@ export const createGig = z.object({
   needs: longText.optional(),
   notes: longText.optional(),
   schedule: z.array(scheduleRow).max(40).optional(),
-  expenses: z.array(expense).max(100).optional(),
+  expenses: z.array(createExpense).max(100).optional(),
   lead_source: leadSource.optional(),
   referrer_name: shortText.optional(),
   channel_handle: shortText.optional(),
@@ -110,13 +113,10 @@ export const createGig = z.object({
   deposit_amount: optionalMoney,
   approved_by: z.literal("rohan").optional(),
   allow_duplicate: z.boolean().optional(),
-}).strip().refine(
-  v => !v.end_date || v.end_date >= v.date,
-  { message: "end_date must not be before date", path: ["end_date"] },
-).refine(
-  v => !(v.start_time && v.end_time) || v.end_time > v.start_time || !!v.end_date,
-  { message: "end_time must be after start_time", path: ["end_time"] },
-);
+}).strip().superRefine((v, c) => {
+  const bad = dateProblem(v.date, v.end_date, v.start_time, v.end_time);
+  if (bad) c.addIssue({ code: "custom", message: bad.message, path: [bad.field] });
+});
 
 export const updateGig = z.object({
   title: name.optional(),
@@ -148,7 +148,8 @@ export const updateGig = z.object({
   setup_at: instant.optional(),
   balance_due_at: instant.optional(),
   deposit_amount: optionalMoney,
-  quote_status: z.enum(["none", "draft", "sent", "accepted", "declined"]).optional(),
+  // "sent" is not here on purpose: only actually sending sets it.
+  quote_status: z.enum(["accepted", "declined"]).optional(),
   approved_by: z.literal("rohan").optional(),
 }).strip();
 
@@ -173,8 +174,13 @@ export const createInquiry = z.object({
     venue: shortText.optional(),
     guest_count: z.union([z.string().max(20), z.number()]).optional(),
     notes: longText.optional(),
+  }).superRefine((v, c) => {
+    if (!v.date && v.end_date) c.addIssue({ code: "custom", message: "needs a date as well", path: ["end_date"] });
+    const bad = v.date && dateProblem(v.date, v.end_date, v.start_time, v.end_time);
+    if (bad) c.addIssue({ code: "custom", message: bad.message, path: [bad.field] });
   }).optional(),
   lead_source: leadSource,
+  allow_duplicate: z.boolean().optional(),
   communication: z.object({
     channel: channel,
     direction: direction.default("inbound"),
@@ -223,13 +229,17 @@ export const buildQuoteInput = z.object({
 
 const invoiceItem = z.object({
   section: shortText.optional(),
-  name,
-  qty: z.number().min(0).max(9999).default(1),
-  price: money.default(0),
+  name: name.optional(),
+  package_id: z.string().optional(),
+  qty: z.number().gt(0).max(9999).default(1),
+  // No default: a price somebody forgot must not become a free item.
+  price: money.optional(),
   is_included: z.boolean().optional(),
   included_in_package_id: z.string().optional(),
   includes: z.array(z.object({ name: shortText, qty: z.number().int().min(1).max(999).default(1) })).max(50).optional(),
-});
+}).refine(v => v.name || v.package_id, { message: "needs a name or a package_id", path: ["name"] });
+export type InvoiceItemInput = z.output<typeof invoiceItem>;
+const discount = z.object({ name: shortText, amount: money });
 
 export const createInvoice = z.object({
   client_id: z.string().min(1),
@@ -241,11 +251,14 @@ export const createInvoice = z.object({
   tax_rate: z.number().min(0).max(100).optional(),
   notes: longText.optional(),
   hotel_clause: z.boolean().optional(),
-  items: z.array(invoiceItem).min(1).max(200),
-  discounts: z.array(z.object({ name: shortText, amount: money })).max(20).optional(),
+  items: z.array(invoiceItem).min(1).max(200).optional(),
+  discounts: z.array(discount).max(20).optional(),
+  /** Copy the lines, discount and tax rate from the gig's saved quote. */
   from_quote: z.boolean().optional(),
   approved_by: z.literal("rohan").optional(),
-}).strip().refine(
+}).strip().refine(v => v.from_quote ? !!v.gig_id : !!v.items, {
+  message: 'send items, or "from_quote": true with a gig_id', path: ["items"],
+}).refine(v => !(v.from_quote && v.items), { message: "send items or from_quote, not both", path: ["items"] }).refine(
   v => !(v.issue_date && v.due_date) || v.due_date >= v.issue_date,
   { message: "due_date must not be before issue_date", path: ["due_date"] },
 );
@@ -256,6 +269,9 @@ export const updateInvoice = z.object({
   due_date: localDate.optional(),
   notes: longText.optional(),
   gig_id: z.string().nullable().optional(),
+  items: z.array(invoiceItem).min(1).max(200).optional(),
+  discounts: z.array(discount).max(20).optional(),
+  tax_rate: z.number().min(0).max(100).optional(),
   method: paymentMethod.optional(),
   approved_by: z.literal("rohan").optional(),
 }).strip();
@@ -282,9 +298,12 @@ export const createContract = z.object({
   hotel_required: z.boolean().optional(),
   sections: z.array(z.object({ heading: shortText, body: longText })).max(40).optional(),
   approved_by: z.literal("rohan").optional(),
-}).strip();
+}).strip().refine(v => (v.deposit_type ?? "percent") === "flat" || (v.deposit_value ?? 0) <= 100 || v.deposit_type === undefined, {
+  message: "a percentage cannot be more than 100", path: ["deposit_value"],
+});
 
-export const updateContract = createContract.partial().omit({ gig_id: true }).strip();
+const contractFields = z.object(createContract.shape);
+export const updateContract = contractFields.partial().omit({ gig_id: true }).strip();
 
 /* ---------------- communications ---------------- */
 
@@ -305,7 +324,8 @@ export const createCommunication = z.object({
 
 export const sendRequest = z.object({
   approved_by: z.literal("rohan").optional(),
-  note: shortText.optional(),
+  /** How the link will reach them. Only recorded; nothing is emailed. */
+  channel: channel.default("other"),
 }).strip();
 
 /* ---------------- settings ---------------- */
@@ -315,7 +335,12 @@ export const updateSettings = z.object({
   owner_name: shortText.optional(),
   email: email.optional(),
   phone: phone.optional(),
-  deposit: z.object({ type: z.enum(["percent", "flat"]), value: money }).optional(),
+  deposit: z.object({ type: z.enum(["percent", "flat"]), value: money })
+    .refine(d => d.type === "flat" || d.value <= 100, { message: "a percentage cannot be more than 100", path: ["value"] }).optional(),
+  address: shortText.optional(),
+  hotel_text: longText.optional(),
+  hotel_required: z.boolean().optional(),
+  scheduled_jobs_enabled: z.boolean().optional(),
   overtime_rate: money.optional(),
   cancel_days: z.number().int().min(0).max(365).optional(),
   cancel_percent: z.number().min(0).max(100).optional(),
@@ -350,10 +375,50 @@ export const createWebhook = z.object({
 
 /* ---------------- query parameters ---------------- */
 
-export const listQuery = z.object({
+/* Values arrive as text over HTTP and as real booleans and numbers over
+   MCP; both are accepted, and nonsense is refused rather than ignored. */
+
+const flag = z.union([
+  z.boolean(),
+  z.enum(["true", "false", "1", "0", "yes", "no"]).transform(v => v === "true" || v === "1" || v === "yes"),
+]);
+const text = z.string().trim().max(200);
+const paging = {
   limit: z.coerce.number().int().min(1).max(200).default(50),
-  cursor: z.string().optional(),
-  updated_since: instant.optional(),
+  cursor: z.string().max(200).optional(),
+};
+const list = { ...paging, updated_since: instant.optional() };
+
+export const clientsQuery = z.object({
+  ...list, search: text.optional(), lead_source: leadSource.optional(), type: text.optional(),
+  has_email: flag.optional(), has_phone: flag.optional(), include_deleted: flag.optional(),
+});
+export const gigsQuery = z.object({
+  ...list, status: gigStatus.optional(), client_id: text.optional(),
+  date_from: localDate.optional(), date_to: localDate.optional(), search: text.optional(),
+  needs_approval: flag.optional(), include_deleted: flag.optional(),
+});
+export const packagesQuery = z.object({ active: flag.optional(), event_type: text.optional() });
+export const invoicesQuery = z.object({
+  ...list, status: z.enum(["draft", "sent", "partial", "overdue", "paid"]).optional(),
+  client_id: text.optional(), gig_id: text.optional(), overdue: flag.optional(),
+});
+export const contractsQuery = z.object({
+  ...list, status: z.enum(["draft", "sent", "signed", "void"]).optional(),
+  client_id: text.optional(), gig_id: text.optional(),
+});
+export const communicationsQuery = z.object({
+  ...paging, client_id: text.optional(), gig_id: text.optional(),
+  since: instant.optional(), updated_since: instant.optional(),
+});
+export const attentionQuery = z.object({
+  severity: z.enum(["critical", "high", "medium", "low"]).optional(), kind: text.optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+export const followUpsQuery = z.object({ before: instant.optional() });
+export const auditQuery = z.object({
+  ...paging, since: instant.optional(), resource: text.optional(),
+  actor: z.enum(["rohan", "muse", "system"]).optional(),
 });
 
 export const availabilityQuery = z.object({
@@ -361,7 +426,34 @@ export const availabilityQuery = z.object({
   start: hhmm.optional(),
   end: hhmm.optional(),
   buffer_minutes: z.coerce.number().int().min(0).max(1440).default(0),
-});
+}).refine(q => !q.end || q.start, { message: "needs a start as well", path: ["start"] });
+
+/* ---------------- the public inquiry form ---------------- */
+
+export const publicInquiry = z.object({
+  name,
+  email: email.optional(),
+  phone: phone.optional(),
+  event_type: shortText.optional(),
+  date: localDate.optional(),
+  venue: shortText.optional(),
+  guest_count: z.union([z.string().max(20), z.number()]).optional(),
+  message: z.string().trim().max(4000).optional(),
+  /** Honeypot: hidden on the form, so only a bot fills it in. */
+  website: z.string().max(500).optional(),
+  turnstile_token: z.string().max(4000).optional(),
+}).strip().refine(v => v.email || v.phone, { message: "an email or a phone number is needed to reply", path: ["email"] });
+
+/* ---------------- message templates ---------------- */
+
+export const updateTemplate = z.object({ subject: shortText.min(1), body: longText.min(1) }).strip();
+export const previewTemplate = z.object({
+  client_id: z.string().optional(),
+  gig_id: z.string().optional(),
+  invoice_id: z.string().optional(),
+  contract_id: z.string().optional(),
+  variables: z.record(z.string().max(50), z.string().max(2000)).optional(),
+}).strip();
 
 /** zod issues → the `fields` map the error contract promises. */
 export function fieldErrors(err: z.ZodError): Record<string, string> {

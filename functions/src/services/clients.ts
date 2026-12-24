@@ -1,31 +1,19 @@
-import { z } from "zod";
-import { ApiError, conflict, notFound } from "../errors";
+import { ApiError, conflict, notFound, unprocessable } from "../errors";
 import { newRecordId } from "../ids";
 import { paginate, type ListPage } from "../store";
 import { clientOut, communicationOut, gigOut, invoiceOut } from "../shape";
-import { createClient, updateClient, createCommunication } from "../schemas";
+import { clientsQuery, communicationsQuery, createClient, updateClient, createCommunication } from "../schemas";
 import { toInstant } from "../time";
 import { invoicePaidCents, invoiceTotalCents } from "../domain";
 import { toDollars } from "../money";
 import type { Client, Communication } from "../types";
-import { audit, changedFields, emit, live, loadAccount, requireScope, today, type Ctx , asRecord } from "./context";
+import { audit, changedFields, emit, live, loadAccount, parseBody, requireScope, today, type Ctx, asRecord } from "./context";
 
 /* ---------------- reading ---------------- */
 
-export interface ListClientsQuery {
-  search?: string;
-  lead_source?: string;
-  type?: string;
-  has_email?: boolean;
-  has_phone?: boolean;
-  updated_since?: string;
-  include_deleted?: boolean;
-  limit: number;
-  cursor?: string;
-}
-
-export async function listClients(ctx: Ctx, q: ListClientsQuery): Promise<ListPage<ReturnType<typeof clientOut>>> {
+export async function listClients(ctx: Ctx, query: unknown): Promise<ListPage<ReturnType<typeof clientOut>>> {
   requireScope(ctx, "read");
+  const q = clientsQuery.parse(query);
   const account = await loadAccount(ctx);
   let rows: Client[] = q.include_deleted ? (account.clients ?? []) : live(account.clients);
 
@@ -80,7 +68,10 @@ export async function getClient(ctx: Ctx, id: string) {
 /* ---------------- duplicate protection ---------------- */
 
 const normEmail = (v?: string) => String(v ?? "").trim().toLowerCase();
-const normPhone = (v?: string) => String(v ?? "").replace(/\D/g, "");
+const normPhone = (v?: string) => {
+  const d = String(v ?? "").replace(/\D/g, "");
+  return d.length === 11 && d.startsWith("1") ? d.slice(1) : d;   // +1 555… is 555…
+};
 const normHandle = (v?: string) => String(v ?? "").trim().replace(/^@/, "").toLowerCase();
 
 export function findDuplicate(clients: Client[], candidate: { email?: string; phone?: string; channel_handle?: string }): Client | undefined {
@@ -97,7 +88,7 @@ export function findDuplicate(clients: Client[], candidate: { email?: string; ph
 
 export async function createClientRecord(ctx: Ctx, body: unknown) {
   requireScope(ctx, "write");
-  const input = createClient.parse(body);
+  const input = parseBody(ctx, createClient, body);
 
   return ctx.store.updateAccount(ctx.uid, account => {
     const existing = findDuplicate(live(account.clients), input);
@@ -137,7 +128,7 @@ export async function createClientRecord(ctx: Ctx, body: unknown) {
 
 export async function updateClientRecord(ctx: Ctx, id: string, body: unknown) {
   requireScope(ctx, "write");
-  const input = updateClient.parse(body);
+  const input = parseBody(ctx, updateClient, body);
 
   const result = await ctx.store.updateAccount(ctx.uid, account => {
     const client = live(account.clients).find(c => c.id === id);
@@ -165,12 +156,12 @@ export async function updateClientRecord(ctx: Ctx, id: string, body: unknown) {
       if (v !== undefined) (asRecord(client))[to] = v;
     }
     client.updatedAt = toInstant(ctx.now);
-    return { client, before, gainedContact: (!before.email && !!client.email) || (!before.phone && !!client.phone) };
+    return { client, before, contactChanged: before.email !== client.email || before.phone !== client.phone };
   });
 
   const fields = changedFields(asRecord(result.before), asRecord(result.client));
   await audit(ctx, "update", "client", id, { fields, before: asRecord(result.before), after: asRecord(result.client) });
-  if (result.gainedContact) {
+  if (result.contactChanged) {
     emit(ctx, "client.contact_updated", { type: "client", id }, { fields });
   }
   return { client: clientOut(result.client) };
@@ -210,14 +201,19 @@ export async function restoreClient(ctx: Ctx, id: string) {
 
 /* ---------------- communications ---------------- */
 
+/** Logging an old message must not make the last contact look older. */
+const latest = (a: string | undefined, b: string) => (a && a > b ? a : b);
+
 export async function logCommunication(ctx: Ctx, body: unknown) {
   requireScope(ctx, "write");
-  const input = createCommunication.parse(body);
+  const input = parseBody(ctx, createCommunication, body);
   const account = await loadAccount(ctx);
 
   const client = live(account.clients).find(c => c.id === input.client_id);
   if (!client) throw notFound("Client");
-  if (input.gig_id && !live(account.events).some(g => g.id === input.gig_id)) throw notFound("Gig");
+  const gig = input.gig_id ? live(account.events).find(g => g.id === input.gig_id) : undefined;
+  if (input.gig_id && !gig) throw notFound("Gig");
+  if (gig && gig.clientId !== client.id) throw unprocessable("That gig belongs to a different client.");
 
   const comm: Communication = {
     id: newRecordId(),
@@ -237,11 +233,11 @@ export async function logCommunication(ctx: Ctx, body: unknown) {
   if (input.set_last_contact || input.next_follow_up_at !== undefined) {
     await ctx.store.updateAccount(ctx.uid, acc => {
       const c = (acc.clients ?? []).find(x => x.id === input.client_id);
-      if (c && input.set_last_contact) { c.lastContactAt = comm.occurredAt; c.updatedAt = toInstant(ctx.now); }
+      if (c && input.set_last_contact) { c.lastContactAt = latest(c.lastContactAt, comm.occurredAt); c.updatedAt = toInstant(ctx.now); }
       if (input.gig_id) {
         const g = (acc.events ?? []).find(x => x.id === input.gig_id);
         if (g) {
-          if (input.set_last_contact) g.lastContactAt = comm.occurredAt;
+          if (input.set_last_contact) g.lastContactAt = latest(g.lastContactAt, comm.occurredAt);
           if (input.next_follow_up_at !== undefined) {
             if (input.next_follow_up_at === null) delete g.nextFollowUpAt;
             else g.nextFollowUpAt = input.next_follow_up_at;
@@ -251,6 +247,7 @@ export async function logCommunication(ctx: Ctx, body: unknown) {
       } else if (c && input.next_follow_up_at !== undefined) {
         if (input.next_follow_up_at === null) delete c.nextFollowUpAt;
         else c.nextFollowUpAt = input.next_follow_up_at;
+        c.updatedAt = toInstant(ctx.now);
       }
     });
   }
@@ -259,16 +256,11 @@ export async function logCommunication(ctx: Ctx, body: unknown) {
   return { communication: communicationOut(comm) };
 }
 
-export async function listCommunications(ctx: Ctx, q: { client_id?: string; gig_id?: string; since?: string; limit: number; cursor?: string }) {
+export async function listCommunications(ctx: Ctx, query: unknown) {
   requireScope(ctx, "read");
-  const page = await ctx.store.listCommunications(ctx.uid, q);
+  const q = communicationsQuery.parse(query);
+  const page = await ctx.store.listCommunications(ctx.uid, {
+    clientId: q.client_id, gigId: q.gig_id, since: q.since ?? q.updated_since, limit: q.limit, cursor: q.cursor,
+  });
   return { data: page.data.map(communicationOut), nextCursor: page.nextCursor };
 }
-
-export const ClientQuery = z.object({
-  search: z.string().max(200).optional(),
-  lead_source: z.string().max(40).optional(),
-  type: z.string().max(40).optional(),
-  has_email: z.coerce.boolean().optional(),
-  has_phone: z.coerce.boolean().optional(),
-});

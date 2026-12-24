@@ -2,35 +2,25 @@ import { conflict, notFound, unprocessable } from "../errors";
 import { newRecordId } from "../ids";
 import { paginate } from "../store";
 import { gigOut, clientOut, invoiceOut, contractOut, communicationOut } from "../shape";
-import { createGig, updateGig, createInquiry, availabilityQuery } from "../schemas";
-import { toInstant } from "../time";
+import { availabilityQuery, createExpense, createGig, createInquiry, gigsQuery, updateGig } from "../schemas";
+import { addDaysLocal, dateProblem, daysBetweenLocal, localParts, toInstant } from "../time";
+import { calendarProvider } from "../integrations/calendar";
 import {
-  checkTransition, findConflicts, firstFollowUp, holdExpiry, gigDays,
+  ASSUMED_LENGTH, checkTransition, findConflicts, firstFollowUp, holdExpiry, refreshGigApproval,
 } from "../domain";
-import type { Client, Communication, Gig, GigStatus } from "../types";
+import type { Account, Client, Communication, Gig, GigStatus, Package } from "../types";
 import {
-  audit, changedFields, emit, hasScope, live, loadAccount, requireScope, today,
+  audit, changedFields, emit, hasScope, isApproved, live, loadAccount, parseBody, requireScope, today,
   asRecord, type Ctx,
 } from "./context";
+import { approveGigPrice } from "./billing";
 import { findDuplicate } from "./clients";
 
 /* ---------------- reading ---------------- */
 
-export interface ListGigsQuery {
-  status?: GigStatus;
-  client_id?: string;
-  date_from?: string;
-  date_to?: string;
-  search?: string;
-  needs_approval?: boolean;
-  updated_since?: string;
-  include_deleted?: boolean;
-  limit: number;
-  cursor?: string;
-}
-
-export async function listGigs(ctx: Ctx, q: ListGigsQuery) {
+export async function listGigs(ctx: Ctx, query: unknown) {
   requireScope(ctx, "read");
+  const q = gigsQuery.parse(query);
   const account = await loadAccount(ctx);
   const t = today(ctx);
   let rows: Gig[] = q.include_deleted ? (account.events ?? []) : live(account.events);
@@ -65,12 +55,14 @@ export async function getGig(ctx: Ctx, id: string) {
   const comms = await ctx.store.listCommunications(ctx.uid, { gigId: id, limit: 20 });
 
   const nextActions: string[] = [];
+  if (gig.needsApproval) nextActions.push(`Needs Rohan's approval: ${(gig.needsApprovalReasons ?? []).join("; ")}.`);
+  if (gig.dateTbd) nextActions.push("Ask for the event date.");
   if (!client?.email) nextActions.push("Ask the client for an email address — a contract and invoice cannot go out without one.");
   if (gig.fee === "" || gig.fee == null) nextActions.push("Agree a fee and record it.");
   if (gig.status === "inquiry" && !gig.quoteSentAt) nextActions.push("Prepare and send a quote.");
   if (gig.status === "hold" && gig.holdExpiresAt) nextActions.push(`Hold expires ${gig.holdExpiresAt} — confirm or release.`);
   if (gig.status === "booked" && !contracts.some(c => c.client?.signedAt)) nextActions.push("Chase the signed contract.");
-  if (gig.status === "booked" && !invoices.length) nextActions.push("Raise the deposit invoice.");
+  if (gig.status === "booked" && !invoices.length) nextActions.push("Prepare the booking bundle: the contract and the invoice.");
 
   return {
     gig: gigOut(gig, account, t),
@@ -89,13 +81,14 @@ export async function checkAvailability(ctx: Ctx, query: unknown) {
   const q = availabilityQuery.parse(query);
   const account = await loadAccount(ctx);
   const conflicts = findConflicts(live(account.events), q.date, q.start, q.end, q.buffer_minutes);
+  const calendar = await calendarConflicts(ctx, q, new Set(conflicts.map(c => c.gigId)));
   return {
     date: q.date,
     start: q.start ?? null,
     end: q.end ?? null,
     buffer_minutes: q.buffer_minutes,
-    available: conflicts.length === 0,
-    conflicts: conflicts.map(c => ({
+    available: conflicts.length + calendar.length === 0,
+    conflicts: [...conflicts.map(c => ({
       source: c.source,
       gig_id: c.gigId,
       title: c.title,
@@ -103,30 +96,67 @@ export async function checkAvailability(ctx: Ctx, query: unknown) {
       date: c.date,
       start_time: c.startTime ?? null,
       end_time: c.endTime ?? null,
-      reason: c.reason,
-    })),
-    // Google Calendar conflicts will be appended to `conflicts` with
-    // source: "calendar"; the shape does not change when they are.
-    sources_checked: ["gigs"],
+      reason: c.reason as string,
+    })), ...calendar],
+    sources_checked: calendarProvider() ? ["gigs", "calendar"] : ["gigs"],
   };
+}
+
+/** Busy times from a connected calendar, in the same shape as a gig. */
+async function calendarConflicts(ctx: Ctx, q: { date: string; start?: string; end?: string; buffer_minutes: number }, seen: Set<string>) {
+  const provider = calendarProvider();
+  if (!provider) return [];
+  const minutes = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+  const from = q.start ? minutes(q.start) : 0;
+  const end = q.end ? minutes(q.end) : from + ASSUMED_LENGTH;
+  const to = !q.start ? 1440 : end > from ? end : end + 1440;
+  const busy = await provider.listBusy(ctx.uid, addDaysLocal(q.date, -1), addDaysLocal(q.date, 1));
+  return busy.flatMap(b => {
+    if (b.gigId && seen.has(b.gigId)) return [];
+    const s = localParts(b.start), e = localParts(b.end);
+    if (!s || !e) return [];
+    const at = (p: { date: string; minutes: number }) => daysBetweenLocal(q.date, p.date) * 1440 + p.minutes;
+    if (at(s) >= to + q.buffer_minutes || at(e) <= from - q.buffer_minutes) return [];
+    const overlaps = at(s) < to && at(e) > from;
+    return [{
+      source: "calendar" as const, gig_id: b.gigId ?? null, title: b.title, status: null,
+      date: s.date, start_time: null, end_time: null, reason: overlaps ? "overlapping_times" : "within_buffer",
+    }];
+  });
 }
 
 /* ---------------- approval ---------------- */
 
 /** Booking is Rohan's decision. An agent may prepare it, never commit it. */
-function assertBookingApproved(ctx: Ctx, approvedBy: string | undefined) {
-  if (approvedBy === "rohan" || hasScope(ctx, "admin")) return;
+function assertBookingApproved(ctx: Ctx, approvedBy: string | undefined, what = "Booking a gig") {
+  if (isApproved(ctx, approvedBy)) return;
   throw unprocessable(
-    'Booking a gig needs Rohan\'s approval. Send "approved_by": "rohan" once he has confirmed, or use an admin key.',
+    `${what} needs Rohan's approval. Send "approved_by": "rohan" once it is confirmed, or use an admin key.`,
     { code_detail: "approval_required", field: "approved_by" },
   );
 }
+
+/** Flags a price nobody has agreed to, or clears it once Rohan has. */
+function settleApproval(ctx: Ctx, gig: Gig, packages: Package[], approvedBy: string | undefined, priceSent: boolean) {
+  if (approvedBy === "rohan" || (priceSent && hasScope(ctx, "admin"))) approveGigPrice(gig, packages);
+  else refreshGigApproval(gig, packages);
+}
+
+/** Other holds and bookings in the way. A warning, not a refusal: only
+    Rohan knows whether two jobs in a day can both be done. */
+function clashes(account: Account, gig: Gig) {
+  if (gig.dateTbd || !["hold", "booked"].includes(gig.status)) return [];
+  return findConflicts(live(account.events).filter(g => g.id !== gig.id), gig.date, gig.startTime, gig.endTime)
+    .map(c => ({ gig_id: c.gigId, title: c.title, status: c.status, reason: c.reason }));
+}
+
+const sameKind = (a?: string, b?: string) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
 
 /* ---------------- writing ---------------- */
 
 export async function createGigRecord(ctx: Ctx, body: unknown) {
   requireScope(ctx, "write");
-  const input = createGig.parse(body);
+  const input = parseBody(ctx, createGig, body);
   const status = (input.status ?? "inquiry") as GigStatus;
   if (status === "booked") assertBookingApproved(ctx, input.approved_by);
   if (status === "completed") throw unprocessable("A new gig cannot start as completed.");
@@ -136,9 +166,8 @@ export async function createGigRecord(ctx: Ctx, body: unknown) {
 
     if (!input.allow_duplicate) {
       const dup = live(account.events).find(g =>
-        g.clientId === input.client_id && g.date === input.date
-        && String(g.type ?? "").toLowerCase() === String(input.type ?? "").toLowerCase()
-        && g.status !== "cancelled");
+        g.clientId === input.client_id && g.date === input.date && !g.dateTbd
+        && sameKind(g.type, input.type) && g.status !== "cancelled");
       if (dup) {
         throw conflict(
           `There is already a ${input.type ?? "gig"} for this client on ${input.date}.`,
@@ -187,8 +216,10 @@ export async function createGigRecord(ctx: Ctx, body: unknown) {
       depositAmount: input.deposit_amount ?? undefined,
       approvedBy: status === "booked" ? "rohan" : undefined,
       approvedAt: status === "booked" ? now : undefined,
+      createdAt: now,
       updatedAt: now,
     };
+    settleApproval(ctx, g, live(account.packages), input.approved_by, input.fee != null);
     account.events = [...(account.events ?? []), g];
     return g;
   });
@@ -198,19 +229,23 @@ export async function createGigRecord(ctx: Ctx, body: unknown) {
   emit(ctx, "gig.status_changed", { type: "gig", id: gig.id }, { from: null, to: gig.status });
 
   const account = await loadAccount(ctx);
-  return { gig: gigOut(gig, account, today(ctx)) };
+  return { gig: gigOut(gig, account, today(ctx)), date_conflicts: clashes(account, gig) };
 }
 
 export async function updateGigRecord(ctx: Ctx, id: string, body: unknown) {
   requireScope(ctx, "write");
-  const input = updateGig.parse(body);
+  const input = parseBody(ctx, updateGig, body);
 
   const result = await ctx.store.updateAccount(ctx.uid, account => {
     const gig = live(account.events).find(g => g.id === id);
     if (!gig) throw notFound("Gig");
     const before = { ...gig };
 
-    if (input.client_id && !live(account.clients).some(c => c.id === input.client_id)) throw notFound("Client");
+    if (input.client_id && input.client_id !== gig.clientId) {
+      if (!live(account.clients).some(c => c.id === input.client_id)) throw notFound("Client");
+      const papers = [...live(account.invoices), ...live(account.contracts)].filter(x => x.eventId === id);
+      if (papers.length) throw unprocessable("That gig already has an invoice or contract in the current client's name.");
+    }
 
     if (input.status && input.status !== gig.status) {
       const check = checkTransition(gig.status, input.status);
@@ -220,6 +255,10 @@ export async function updateGigRecord(ctx: Ctx, id: string, body: unknown) {
         });
       }
       if (input.status === "booked") assertBookingApproved(ctx, input.approved_by);
+      if (check.needsApproval) assertBookingApproved(ctx, input.approved_by, "Cancelling a booked gig");
+      if (gig.dateTbd && !input.date && (input.status === "hold" || input.status === "booked")) {
+        throw unprocessable("That gig has no date yet, so there is nothing to hold.", { code_detail: "date_tbd" });
+      }
     }
 
     const map: Record<string, keyof Gig> = {
@@ -236,6 +275,7 @@ export async function updateGigRecord(ctx: Ctx, id: string, body: unknown) {
       const v = (asRecord(input))[from];
       if (v !== undefined) (asRecord(gig))[to] = v;
     }
+    if (input.date !== undefined) delete gig.dateTbd;
     if (input.end_date !== undefined) { if (input.end_date === null) delete gig.endDate; else gig.endDate = input.end_date; }
     if (input.guest_count !== undefined) gig.guestCount = String(input.guest_count);
     if (input.fee !== undefined) gig.fee = input.fee == null ? "" : input.fee;
@@ -250,8 +290,10 @@ export async function updateGigRecord(ctx: Ctx, id: string, body: unknown) {
       }));
     }
 
-    if (gig.endDate && gig.endDate < gig.date) {
-      throw unprocessable("end_date must not be before date.");
+    // Checked as it will stand: half of a pair may already be on file.
+    if (["date", "end_date", "start_time", "end_time"].some(k => asRecord(input)[k] !== undefined)) {
+      const bad = dateProblem(gig.date, gig.endDate, gig.startTime, gig.endTime);
+      if (bad) throw unprocessable(`${bad.message}.`, { field: bad.field });
     }
 
     if (input.status && input.status !== before.status) {
@@ -261,11 +303,15 @@ export async function updateGigRecord(ctx: Ctx, id: string, body: unknown) {
         gig.approvedAt = toInstant(ctx.now);
         delete gig.holdExpiresAt;
       }
+      if (input.status === "inquiry") delete gig.holdExpiresAt;
       if (input.status === "hold" && !gig.holdExpiresAt) {
         gig.holdExpiresAt = holdExpiry(account.settings, ctx.now);
       }
     }
 
+    if (input.fee !== undefined || input.approved_by) {
+      settleApproval(ctx, gig, live(account.packages), input.approved_by, input.fee !== undefined);
+    }
     gig.updatedAt = toInstant(ctx.now);
     return { gig, before };
   });
@@ -277,7 +323,8 @@ export async function updateGigRecord(ctx: Ctx, id: string, body: unknown) {
   }
 
   const account = await loadAccount(ctx);
-  return { gig: gigOut(result.gig, account, today(ctx)) };
+  const moved = input.status !== undefined || input.date !== undefined || input.start_time !== undefined || input.end_time !== undefined;
+  return { gig: gigOut(result.gig, account, today(ctx)), ...(moved ? { date_conflicts: clashes(account, result.gig) } : {}) };
 }
 
 export async function deleteGig(ctx: Ctx, id: string) {
@@ -287,8 +334,14 @@ export async function deleteGig(ctx: Ctx, id: string) {
     if (!g) throw notFound("Gig");
     const invoices = live(account.invoices).filter(i => i.eventId === id && i.status !== "draft");
     if (invoices.length) {
-      throw unprocessable(`That gig has ${invoices.length} invoice(s) that have left draft. Void them first.`, {
+      throw unprocessable(`That gig has ${invoices.length} invoice(s) that have left draft. Delete or move them first.`, {
         invoice_ids: invoices.map(i => i.id),
+      });
+    }
+    const contracts = live(account.contracts).filter(c => c.eventId === id && c.sentAt && c.status !== "void");
+    if (contracts.length) {
+      throw unprocessable(`That gig has ${contracts.length} contract(s) out with the client. Void them in the app first.`, {
+        contract_ids: contracts.map(c => c.id),
       });
     }
     g.deletedAt = toInstant(ctx.now);
@@ -314,14 +367,7 @@ export async function restoreGig(ctx: Ctx, id: string) {
 
 export async function addExpense(ctx: Ctx, gigId: string, body: unknown) {
   requireScope(ctx, "write");
-  const input = (await import("../schemas")).createGig;
-  void input;
-  const { z } = await import("zod");
-  const parsed = z.object({
-    category: z.string().trim().max(100).optional(),
-    name: z.string().trim().max(200).optional(),
-    amount: z.number().finite().min(0).max(1_000_000),
-  }).strip().parse(body);
+  const parsed = parseBody(ctx, createExpense, body);
 
   const out = await ctx.store.updateAccount(ctx.uid, account => {
     const gig = live(account.events).find(g => g.id === gigId);
@@ -342,22 +388,21 @@ export async function addExpense(ctx: Ctx, gigId: string, body: unknown) {
    create the inquiry gig, log the first message, and set the first
    follow-up from the cadence settings. */
 
-export async function createInquiryRecord(ctx: Ctx, body: unknown) {
+export async function createInquiryRecord(ctx: Ctx, body: unknown, opts: { fromStranger?: boolean } = {}) {
   requireScope(ctx, "write");
-  const input = createInquiry.parse(body);
+  const input = parseBody(ctx, createInquiry, body);
   const now = toInstant(ctx.now);
 
   const result = await ctx.store.updateAccount(ctx.uid, account => {
     let client = findDuplicate(live(account.clients), input.client);
     let clientCreated = false;
 
-    if (!client) {
+    if (!client && !opts.fromStranger) {
       // Match on name only when there is nothing else to go on, so two
       // different Priyas with different emails stay two clients.
-      const byName = live(account.clients).find(c =>
-        c.name.trim().toLowerCase() === input.client.name.trim().toLowerCase());
+      const byName = live(account.clients).filter(c => sameKind(c.name, input.client.name));
       const noContact = !input.client.email && !input.client.phone && !input.client.channel_handle;
-      if (byName && noContact) client = byName;
+      if (byName.length === 1 && noContact) client = byName[0];
     }
 
     if (!client) {
@@ -376,7 +421,7 @@ export async function createInquiryRecord(ctx: Ctx, body: unknown) {
       } as Client;
       account.clients = [...(account.clients ?? []), client];
       clientCreated = true;
-    } else {
+    } else if (!opts.fromStranger) {
       // An existing client who finally sent an email: record it.
       if (input.client.email && !client.email) client.email = input.client.email;
       if (input.client.phone && !client.phone) client.phone = input.client.phone;
@@ -387,6 +432,14 @@ export async function createInquiryRecord(ctx: Ctx, body: unknown) {
     }
 
     const g = input.gig ?? {};
+    const existing = live(account.events).find(e => e.clientId === client!.id && sameKind(e.type, g.type)
+      && (g.date ? e.date === g.date && !e.dateTbd && e.status !== "cancelled" : e.dateTbd && e.status === "inquiry"));
+    if (existing && !input.allow_duplicate) {
+      throw conflict(`${client.name} already has this enquiry open.`, {
+        existing_gig_id: existing.id, existing_client_id: client.id,
+        hint: 'log the message on that gig, or send "allow_duplicate": true if it is a second event',
+      });
+    }
     const gig: Gig = {
       id: newRecordId(),
       clientId: client.id,
@@ -396,6 +449,7 @@ export async function createInquiryRecord(ctx: Ctx, body: unknown) {
       // An inquiry with no date yet is normal; park it on today so it
       // stays visible, and the date is corrected when they confirm.
       date: g.date ?? today(ctx),
+      dateTbd: g.date ? undefined : true,
       endDate: g.end_date,
       startTime: g.start_time,
       endTime: g.end_time,
@@ -410,8 +464,8 @@ export async function createInquiryRecord(ctx: Ctx, body: unknown) {
       lastContactAt: now,
       nextFollowUpAt: firstFollowUp(account.settings, ctx.now),
       needsApproval: false,
+      createdAt: now,
       updatedAt: now,
-      ...(g.date ? {} : { needsApprovalReasons: ["no event date given yet"] }),
     };
     account.events = [...(account.events ?? []), gig];
 
@@ -454,7 +508,7 @@ export async function createInquiryRecord(ctx: Ctx, body: unknown) {
     ? (result.missing.includes("email")
       ? "Reply asking for their email address first — that is what the contract and invoice need — and their phone number second."
       : "Reply asking for a phone number.")
-    : "Check availability for the date, then prepare a quote.";
+    : result.dateAssumed ? "Ask for the event date." : "Check availability for the date, then prepare a quote.";
 
   return {
     client: clientOut(result.client),
@@ -462,10 +516,7 @@ export async function createInquiryRecord(ctx: Ctx, body: unknown) {
     gig: gigOut(result.gig, account, today(ctx)),
     communication: communication ? communicationOut(communication) : null,
     missing_contact: result.missing,
-    date_assumed: result.dateAssumed,
     next_follow_up_at: result.gig.nextFollowUpAt ?? null,
     suggested_next_action: suggested,
   };
 }
-
-export { gigDays };

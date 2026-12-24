@@ -7,61 +7,70 @@
 
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { z } from "zod";
 import { API_VERSION, BASE_PATH, listRoutes } from "../http/router";
+import * as S from "../schemas";
 
-interface Doc { summary: string; description?: string; params?: string[] }
+/** `query` and `body` are the validators the services themselves use, so
+    the published fields and limits are the enforced ones. */
+interface Doc { summary: string; description?: string; query?: z.ZodType; body?: z.ZodType }
 
 /** One line per route, in the router's own notation. */
 export const DOCS: Record<string, Doc> = {
   "GET /me": { summary: "Who this key belongs to, and what it may do" },
-  "GET /clients": { summary: "List clients", params: ["search", "lead_source", "type", "has_email", "has_phone", "updated_since", "limit", "cursor"] },
-  "POST /clients": { summary: "Add a client", description: "409 with the existing client's id if the email, phone or handle is already on file. Send allow_duplicate to override." },
+  "GET /clients": { summary: "List clients", query: S.clientsQuery },
+  "POST /clients": { summary: "Add a client", description: "409 with the existing client's id if the email, phone or handle is already on file. Send allow_duplicate to override.", body: S.createClient },
   "GET /clients/:id": { summary: "One client, with gigs, invoices, lifetime paid and what is open" },
-  "PATCH /clients/:id": { summary: "Change a client — including logging an email or phone when a referral replies" },
+  "PATCH /clients/:id": { summary: "Change a client — including logging an email or phone when a referral replies", body: S.updateClient },
   "DELETE /clients/:id": { summary: "Soft-delete a client (admin)" },
   "POST /clients/:id/restore": { summary: "Restore a soft-deleted client (admin)" },
-  "GET /clients/:id/communications": { summary: "That client's message history", params: ["limit", "cursor"] },
-  "POST /clients/:id/communications": { summary: "Log a conversation with that client" },
-  "GET /gigs": { summary: "List gigs and enquiries", params: ["status", "client_id", "date_from", "date_to", "search", "needs_approval", "updated_since", "limit", "cursor"] },
-  "POST /gigs": { summary: "Create a gig", description: "Creating one as booked requires approved_by \"rohan\" or an admin key." },
+  "GET /clients/:id/communications": { summary: "That client's message history", query: S.communicationsQuery },
+  "POST /clients/:id/communications": { summary: "Log a conversation with that client", body: S.createCommunication.omit({ client_id: true }) },
+  "GET /gigs": { summary: "List gigs and enquiries", query: S.gigsQuery },
+  "POST /gigs": { summary: "Create a gig", description: "Creating one as booked requires approved_by \"rohan\" or an admin key.", body: S.createGig },
   "GET /gigs/:id": { summary: "One gig, with client, money, contract and invoice state, messages and next actions" },
-  "PATCH /gigs/:id": { summary: "Change a gig or move it along the pipeline", description: "Status transitions are validated. Booking needs approval; un-booking needs an admin key." },
+  "PATCH /gigs/:id": { summary: "Change a gig or move it along the pipeline", description: "Status transitions are validated. Booking needs approval; un-booking needs an admin key.", body: S.updateGig },
   "DELETE /gigs/:id": { summary: "Soft-delete a gig (admin)" },
   "POST /gigs/:id/restore": { summary: "Restore a soft-deleted gig (admin)" },
-  "POST /gigs/:id/expenses": { summary: "Add a cost to a gig" },
-  "POST /inquiries": { summary: "Log an enquiry: find-or-create the client, open the gig, record the first message", description: "The main entry point for a forwarded text or DM. Fully idempotent." },
-  "GET /availability": { summary: "Whether a date and time is free", params: ["date", "start", "end", "buffer_minutes"] },
-  "GET /packages": { summary: "The rate card", params: ["active", "event_type"] },
-  "POST /packages": { summary: "Add a package (admin)" },
-  "PATCH /packages/:id": { summary: "Change a package (admin)" },
+  "POST /gigs/:id/expenses": { summary: "Add a cost to a gig", body: S.createExpense },
+  "POST /inquiries": { summary: "Log an enquiry: find-or-create the client, open the gig, record the first message", description: "The main entry point for a forwarded text or DM. Fully idempotent.", body: S.createInquiry },
+  "GET /availability": { summary: "Whether a date and time is free", query: S.availabilityQuery },
+  "GET /packages": { summary: "The rate card", query: S.packagesQuery },
+  "POST /packages": { summary: "Add a package (admin)", body: S.createPackage },
+  "PATCH /packages/:id": { summary: "Change a package (admin)", body: S.updatePackage },
   "DELETE /packages/:id": { summary: "Soft-delete a package (admin)" },
-  "POST /gigs/:id/quote": { summary: "Build and save a quote on a gig", description: "Returns lines, subtotal, deposit and balance. Anything off the rate card, discounted or unpriced comes back needs_approval with reasons, saved as a draft. Does not send." },
-  "POST /gigs/:id/quote/send": { summary: "Send a quote (send scope + approval)" },
-  "POST /gigs/:id/booking-bundle": { summary: "Prepare the contract and deposit invoice as drafts" },
-  "POST /gigs/:id/booking-bundle/send": { summary: "Send the prepared bundle (send scope + approval)" },
-  "GET /contracts": { summary: "List contracts", params: ["status", "client_id", "gig_id", "limit", "cursor"] },
-  "POST /contracts": { summary: "Draw up a contract from a gig" },
+  "POST /gigs/:id/quote": { summary: "Build and save a quote on a gig", description: "Returns lines, subtotal, deposit and balance. Anything off the rate card, discounted or unpriced comes back needs_approval with reasons, saved as a draft. Does not send.", body: S.buildQuoteInput },
+  "POST /gigs/:id/quote/send": { summary: "Send a quote (send scope + approval)", body: S.sendRequest },
+  "POST /gigs/:id/booking-bundle": { summary: "Prepare the contract and the invoice as drafts", description: "The invoice carries the whole quote, with the deposit due stated on it. Asked again, it refreshes the same two drafts." },
+  "POST /gigs/:id/booking-bundle/send": { summary: "Send the prepared bundle (send scope + approval)", body: S.sendRequest },
+  "GET /contracts": { summary: "List contracts", query: S.contractsQuery },
+  "POST /contracts": { summary: "Draw up a contract from a gig", body: S.createContract },
   "GET /contracts/:id": { summary: "One contract" },
-  "PATCH /contracts/:id": { summary: "Change an unsigned contract" },
-  "POST /contracts/:id/send": { summary: "Send a contract for signature (send scope + approval)" },
-  "GET /invoices": { summary: "List invoices", params: ["status", "client_id", "gig_id", "overdue", "updated_since", "limit", "cursor"] },
-  "POST /invoices": { summary: "Raise an invoice" },
+  "PATCH /contracts/:id": { summary: "Change an unsigned contract", body: S.updateContract },
+  "POST /contracts/:id/send": { summary: "Send a contract for signature (send scope + approval)", body: S.sendRequest },
+  "GET /invoices": { summary: "List invoices", query: S.invoicesQuery },
+  "POST /invoices": { summary: "Raise an invoice", body: S.createInvoice },
   "GET /invoices/:id": { summary: "One invoice" },
-  "PATCH /invoices/:id": { summary: "Change an invoice's status, dates or notes" },
+  "PATCH /invoices/:id": { summary: "Change an invoice", description: "Items, discounts and tax can change only while it is an unpaid draft. Moving a draft to sent goes through the send gate.", body: S.updateInvoice },
   "DELETE /invoices/:id": { summary: "Soft-delete an invoice with no payments (admin)" },
-  "POST /invoices/:id/payments": { summary: "Record a payment or deposit" },
-  "POST /invoices/:id/send": { summary: "Send an invoice (send scope + approval)" },
-  "GET /needs-attention": { summary: "What actually needs Rohan, worst first", params: ["severity", "kind", "limit"] },
-  "GET /follow-ups/due": { summary: "Follow-ups whose date has arrived, with full context", params: ["before"] },
-  "GET /communications": { summary: "Message history", params: ["client_id", "gig_id", "since", "limit", "cursor"] },
-  "POST /communications": { summary: "Log a conversation" },
+  "POST /invoices/:id/payments": { summary: "Record a payment or deposit", body: S.recordPayment },
+  "POST /invoices/:id/send": { summary: "Send an invoice (send scope + approval)", body: S.sendRequest },
+  "GET /needs-attention": { summary: "What actually needs Rohan, worst first", query: S.attentionQuery },
+  "GET /follow-ups/due": { summary: "Follow-ups whose date has arrived, with full context", query: S.followUpsQuery },
+  "GET /communications": { summary: "Message history", query: S.communicationsQuery },
+  "POST /communications": { summary: "Log a conversation", body: S.createCommunication },
   "GET /dashboard/summary": { summary: "Counts and money totals, computed from the same records the lists return" },
-  "GET /audit-log": { summary: "Every write, append-only", params: ["since", "resource", "actor", "limit", "cursor"] },
+  "GET /audit-log": { summary: "Every write, append-only", query: S.auditQuery },
   "GET /settings": { summary: "Business settings, including the one deposit rule" },
-  "PATCH /settings": { summary: "Change settings (admin). Invoice and contract counters cannot be reset here." },
+  "PATCH /settings": { summary: "Change settings (admin). Invoice and contract counters cannot be reset here.", body: S.updateSettings },
   "GET /export": { summary: "Full JSON export of the account (admin)" },
+  "POST /packages/:id/restore": { summary: "Restore a soft-deleted package (admin)" },
+  "POST /invoices/:id/restore": { summary: "Restore a soft-deleted invoice (admin)" },
+  "GET /templates": { summary: "Message templates, with the variables each one uses" },
+  "PATCH /templates/:id": { summary: "Reword a template (admin)", body: S.updateTemplate },
+  "POST /templates/:id/preview": { summary: "Fill in a template for a client, gig, invoice or contract. Never sends.", body: S.previewTemplate },
   "GET /webhooks": { summary: "Webhook subscriptions (admin)" },
-  "POST /webhooks": { summary: "Subscribe to events (admin). The signing secret is shown once." },
+  "POST /webhooks": { summary: "Subscribe to events (admin). The signing secret is shown once.", body: S.createWebhook },
   "DELETE /webhooks/:id": { summary: "Remove a subscription (admin)" },
   "POST /webhooks/:id/test": { summary: "Send a test event (admin)" },
   "GET /webhooks/deliveries": { summary: "Recent delivery attempts (admin)" },
@@ -71,6 +80,10 @@ const SCOPES: [RegExp, string][] = [
   [/^(DELETE|PATCH) \/settings/, "admin"],
   [/\/(webhooks|export)/, "admin"],
   [/^DELETE /, "admin"],
+  [/^PATCH \/templates/, "admin"],
+  [/\/restore$/, "admin"],
+  [/^(POST|PATCH) \/packages/, "admin"],
+  [/\/preview$/, "read"],
   [/\/(send)$/, "send"],
   [/^(POST|PATCH) /, "write"],
   [/^GET /, "read"],
@@ -78,6 +91,14 @@ const SCOPES: [RegExp, string][] = [
 const scopeFor = (route: string) => SCOPES.find(([re]) => re.test(route))?.[1] ?? "read";
 
 const yamlString = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+
+const schemaOf = (schema: z.ZodType) => {
+  const { $schema: _, ...json } = z.toJSONSchema(schema, { io: "input", unrepresentable: "any" });
+  return json;
+};
+// JSON is YAML, so a schema can sit on one line as it is.
+const requestBody = (schema: z.ZodType) =>
+  ["      requestBody:", `        content: { application/json: { schema: ${JSON.stringify(schemaOf(schema))} } }`];
 
 export function buildSpec(): string {
   const routes = listRoutes().map(r => r.replace(`${BASE_PATH}`, ""));
@@ -111,11 +132,13 @@ export function buildSpec(): string {
   lines.push("    Timestamps are ISO 8601 in UTC. Event dates are local dates");
   lines.push("    (YYYY-MM-DD) in America/New_York and never shift.");
   lines.push("");
-  lines.push("    Every POST accepts an `Idempotency-Key` header. The same key with the");
+  lines.push("    Unknown body fields are dropped and named back in `ignored_fields`.");
+  lines.push("");
+  lines.push("    Every POST and PATCH accepts an `Idempotency-Key` header. The same key with the");
   lines.push("    same body within 24 hours replays the original response; with a");
   lines.push("    different body it is a 409.");
   lines.push("servers:");
-  lines.push("  - url: https://YOUR-FUNCTION-URL");
+  lines.push("  - url: https://REGION-PROJECT.cloudfunctions.net");
   lines.push("    description: The address `firebase deploy` printed for the `api` function");
   lines.push("security:");
   lines.push("  - BearerKey: []");
@@ -124,11 +147,6 @@ export function buildSpec(): string {
   lines.push("    BearerKey:");
   lines.push("      type: http");
   lines.push("      scheme: bearer");
-  lines.push("  parameters:");
-  lines.push("    Limit:");
-  lines.push("      { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }");
-  lines.push("    Cursor:");
-  lines.push("      { name: cursor, in: query, schema: { type: string }, description: From a previous response's next_cursor }");
   lines.push("  schemas:");
   lines.push("    Error:");
   lines.push("      type: object");
@@ -147,13 +165,17 @@ export function buildSpec(): string {
   lines.push("        next_cursor: { type: [string, 'null'] }");
   lines.push("paths:");
 
-  // The unauthenticated routes, which are not in the table.
-  lines.push("  /health:");
-  lines.push("    get:");
-  lines.push("      summary: Liveness, version and server time");
-  lines.push("      security: []");
-  lines.push("      responses:");
-  lines.push('        "200": { description: The service is up }');
+  // Three things outside the route table.
+  lines.push("  /api/v1/health:", "    get:", "      summary: Liveness, version and server time", "      security: []",
+    "      responses:", '        "200": { description: The service is up }');
+  lines.push("  /api/v1/public/inquiries:", "    post:",
+    "      summary: The website enquiry form. 404 unless switched on; see docs/DEPLOY.md",
+    "      security: []", ...requestBody(S.publicInquiry), "      responses:",
+    '        "202": { description: Received. The answer is the same whoever is asking. }',
+    '        "429": { description: Too many from this address }');
+  lines.push("  /api/v1/mcp:", "    post:", "      summary: The MCP endpoint, JSON-RPC 2.0. See docs/MCP.md",
+    "      x-required-scope: read", "      responses:",
+    '        "200": { description: A JSON-RPC response }', '        "202": { description: A notification was accepted }');
 
   for (const [path, methods] of [...byPath.entries()].sort()) {
     lines.push(`  ${BASE_PATH}${path}:`);
@@ -171,21 +193,21 @@ export function buildSpec(): string {
       lines.push(`      summary: ${yamlString(doc.summary)}`);
       if (doc.description) lines.push(`      description: ${yamlString(doc.description)}`);
       lines.push(`      x-required-scope: ${scopeFor(key)}`);
-      if (method !== "get") lines.push("      x-idempotency: Accepts an Idempotency-Key header.");
-      const query = (doc.params ?? []).filter(p => !pathParams.includes(p));
-      if (query.length) {
+      if (method === "post" || method === "patch") lines.push("      x-idempotency: Accepts an Idempotency-Key header.");
+      if (doc.query) {
+        const q = schemaOf(doc.query) as { properties: Record<string, unknown>; required?: string[] };
         lines.push("      parameters:");
-        for (const p of query) {
-          if (p === "limit") { lines.push("        - $ref: '#/components/parameters/Limit'"); continue; }
-          if (p === "cursor") { lines.push("        - $ref: '#/components/parameters/Cursor'"); continue; }
-          lines.push(`        - { name: ${p}, in: query, schema: { type: string } }`);
+        for (const [name, schema] of Object.entries(q.properties)) {
+          if (pathParams.includes(name) || (path.startsWith("/clients/{id}") && name === "client_id")) continue;
+          lines.push(`        - { name: ${name}, in: query, required: ${(q.required ?? []).includes(name)}, schema: ${JSON.stringify(schema)} }`);
         }
       }
+      if (doc.body) lines.push(...requestBody(doc.body));
       lines.push("      responses:");
-      const ok = method === "post" && !/\/(send|restore|test)$/.test(key) ? "201" : "200";
+      const ok = method === "post" && !/\/(send|restore|test|preview)$/.test(key) ? "201" : "200";
       lines.push(`        "${ok}":`);
       lines.push("          description: Success");
-      if (method === "get" && (doc.params ?? []).includes("cursor")) {
+      if (method === "get" && /^GET \/(clients|gigs|invoices|contracts|packages|communications|audit-log|templates|webhooks|needs-attention|follow-ups\/due|webhooks\/deliveries|clients\/:id\/communications)$/.test(key)) {
         lines.push("          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }");
       }
       for (const [code, desc] of [
@@ -210,7 +232,7 @@ export const documentedRoutes = () => Object.keys(DOCS).sort();
 export const actualRoutes = () => listRoutes().map(r => r.replace(BASE_PATH, "")).sort();
 
 if (require.main === module) {
-  const out = resolve(__dirname, "../../../../docs/openapi.yaml");
+  const out = resolve(__dirname, "../../../docs/openapi.yaml");
   writeFileSync(out, buildSpec());
   console.log(`Wrote ${out} (${actualRoutes().length} routes).`);
 }

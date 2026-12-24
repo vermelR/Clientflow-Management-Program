@@ -17,11 +17,13 @@ info:
     Timestamps are ISO 8601 in UTC. Event dates are local dates
     (YYYY-MM-DD) in America/New_York and never shift.
 
-    Every POST accepts an `Idempotency-Key` header. The same key with the
+    Unknown body fields are dropped and named back in `ignored_fields`.
+
+    Every POST and PATCH accepts an `Idempotency-Key` header. The same key with the
     same body within 24 hours replays the original response; with a
     different body it is a 409.
 servers:
-  - url: https://YOUR-FUNCTION-URL
+  - url: https://REGION-PROJECT.cloudfunctions.net
     description: The address `firebase deploy` printed for the `api` function
 security:
   - BearerKey: []
@@ -30,11 +32,6 @@ components:
     BearerKey:
       type: http
       scheme: bearer
-  parameters:
-    Limit:
-      { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
-    Cursor:
-      { name: cursor, in: query, schema: { type: string }, description: From a previous response's next_cursor }
   schemas:
     Error:
       type: object
@@ -52,22 +49,38 @@ components:
         data: { type: array, items: { type: object } }
         next_cursor: { type: [string, 'null'] }
 paths:
-  /health:
+  /api/v1/health:
     get:
       summary: Liveness, version and server time
       security: []
       responses:
         "200": { description: The service is up }
+  /api/v1/public/inquiries:
+    post:
+      summary: The website enquiry form. 404 unless switched on; see docs/DEPLOY.md
+      security: []
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"email":{"type":"string","minLength":3,"maxLength":254},"phone":{"type":"string","minLength":7,"maxLength":32},"event_type":{"type":"string","maxLength":500},"date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"venue":{"type":"string","maxLength":500},"guest_count":{"anyOf":[{"type":"string","maxLength":20},{"type":"number"}]},"message":{"type":"string","maxLength":4000},"website":{"type":"string","maxLength":500},"turnstile_token":{"type":"string","maxLength":4000}},"required":["name"]} } }
+      responses:
+        "202": { description: Received. The answer is the same whoever is asking. }
+        "429": { description: Too many from this address }
+  /api/v1/mcp:
+    post:
+      summary: The MCP endpoint, JSON-RPC 2.0. See docs/MCP.md
+      x-required-scope: read
+      responses:
+        "200": { description: A JSON-RPC response }
+        "202": { description: A notification was accepted }
   /api/v1/audit-log:
     get:
       summary: "Every write, append-only"
       x-required-scope: read
       parameters:
-        - { name: since, in: query, schema: { type: string } }
-        - { name: resource, in: query, schema: { type: string } }
-        - { name: actor, in: query, schema: { type: string } }
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, required: false, schema: {"default":50,"type":"integer","minimum":1,"maximum":200} }
+        - { name: cursor, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
+        - { name: resource, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: actor, in: query, required: false, schema: {"type":"string","enum":["rohan","muse","system"]} }
       responses:
         "200":
           description: Success
@@ -84,10 +97,10 @@ paths:
       summary: "Whether a date and time is free"
       x-required-scope: read
       parameters:
-        - { name: date, in: query, schema: { type: string } }
-        - { name: start, in: query, schema: { type: string } }
-        - { name: end, in: query, schema: { type: string } }
-        - { name: buffer_minutes, in: query, schema: { type: string } }
+        - { name: date, in: query, required: true, schema: {"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"} }
+        - { name: start, in: query, required: false, schema: {"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"} }
+        - { name: end, in: query, required: false, schema: {"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"} }
+        - { name: buffer_minutes, in: query, required: false, schema: {"default":0,"type":"integer","minimum":0,"maximum":1440} }
       responses:
         "200":
           description: Success
@@ -103,14 +116,15 @@ paths:
       summary: "List clients"
       x-required-scope: read
       parameters:
-        - { name: search, in: query, schema: { type: string } }
-        - { name: lead_source, in: query, schema: { type: string } }
-        - { name: type, in: query, schema: { type: string } }
-        - { name: has_email, in: query, schema: { type: string } }
-        - { name: has_phone, in: query, schema: { type: string } }
-        - { name: updated_since, in: query, schema: { type: string } }
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, required: false, schema: {"default":50,"type":"integer","minimum":1,"maximum":200} }
+        - { name: cursor, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: updated_since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
+        - { name: search, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: lead_source, in: query, required: false, schema: {"type":"string","enum":["referral","text","instagram","email","website","other"]} }
+        - { name: type, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: has_email, in: query, required: false, schema: {"anyOf":[{"type":"boolean"},{"type":"string","enum":["0","1","true","false","yes","no"]}]} }
+        - { name: has_phone, in: query, required: false, schema: {"anyOf":[{"type":"boolean"},{"type":"string","enum":["0","1","true","false","yes","no"]}]} }
+        - { name: include_deleted, in: query, required: false, schema: {"anyOf":[{"type":"boolean"},{"type":"string","enum":["0","1","true","false","yes","no"]}]} }
       responses:
         "200":
           description: Success
@@ -127,6 +141,8 @@ paths:
       description: "409 with the existing client's id if the email, phone or handle is already on file. Send allow_duplicate to override."
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"email":{"type":"string","minLength":3,"maxLength":254},"phone":{"type":"string","minLength":7,"maxLength":32},"company":{"type":"string","maxLength":500},"notes":{"type":"string","maxLength":20000},"source":{"type":"string","maxLength":500},"planner_name":{"type":"string","maxLength":500},"planner_email":{"type":"string","minLength":3,"maxLength":254},"lead_source":{"type":"string","enum":["referral","text","instagram","email","website","other"]},"referrer_name":{"type":"string","maxLength":500},"channel_handle":{"type":"string","maxLength":500},"preferred_contact":{"type":"string","enum":["email","phone","instagram","text"]},"next_follow_up_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"allow_duplicate":{"type":"boolean"}},"required":["name"]} } }
       responses:
         "201":
           description: Success
@@ -143,7 +159,6 @@ paths:
     delete:
       summary: "Soft-delete a client (admin)"
       x-required-scope: admin
-      x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
           description: Success
@@ -171,6 +186,8 @@ paths:
       summary: "Change a client — including logging an email or phone when a referral replies"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"email":{"type":"string","minLength":3,"maxLength":254},"phone":{"type":"string","minLength":7,"maxLength":32},"company":{"type":"string","maxLength":500},"notes":{"type":"string","maxLength":20000},"source":{"type":"string","maxLength":500},"planner_name":{"type":"string","maxLength":500},"planner_email":{"type":"string","minLength":3,"maxLength":254},"lead_source":{"type":"string","enum":["referral","text","instagram","email","website","other"]},"referrer_name":{"type":"string","maxLength":500},"channel_handle":{"type":"string","maxLength":500},"preferred_contact":{"type":"string","enum":["email","phone","instagram","text"]},"next_follow_up_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"allow_duplicate":{"type":"boolean"},"last_contact_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"}}} } }
       responses:
         "200":
           description: Success
@@ -188,8 +205,11 @@ paths:
       summary: "That client's message history"
       x-required-scope: read
       parameters:
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, required: false, schema: {"default":50,"type":"integer","minimum":1,"maximum":200} }
+        - { name: cursor, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: gig_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
+        - { name: updated_since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
       responses:
         "200":
           description: Success
@@ -205,6 +225,8 @@ paths:
       summary: "Log a conversation with that client"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"gig_id":{"type":"string"},"channel":{"type":"string","enum":["instagram","text","email","call","in_person","other"]},"direction":{"type":"string","enum":["inbound","outbound"]},"summary":{"type":"string","maxLength":500},"body":{"type":"string","maxLength":20000},"occurred_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"external_ref":{"type":"string","maxLength":500},"set_last_contact":{"default":true,"type":"boolean"},"next_follow_up_at":{"anyOf":[{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},{"type":"null"}]}},"required":["channel","direction","summary"]} } }
       responses:
         "201":
           description: Success
@@ -220,7 +242,7 @@ paths:
       - { name: id, in: path, required: true, schema: { type: string } }
     post:
       summary: "Restore a soft-deleted client (admin)"
-      x-required-scope: write
+      x-required-scope: admin
       x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
@@ -237,11 +259,12 @@ paths:
       summary: "Message history"
       x-required-scope: read
       parameters:
-        - { name: client_id, in: query, schema: { type: string } }
-        - { name: gig_id, in: query, schema: { type: string } }
-        - { name: since, in: query, schema: { type: string } }
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, required: false, schema: {"default":50,"type":"integer","minimum":1,"maximum":200} }
+        - { name: cursor, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: client_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: gig_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
+        - { name: updated_since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
       responses:
         "200":
           description: Success
@@ -257,6 +280,8 @@ paths:
       summary: "Log a conversation"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"client_id":{"type":"string","minLength":1},"gig_id":{"type":"string"},"channel":{"type":"string","enum":["instagram","text","email","call","in_person","other"]},"direction":{"type":"string","enum":["inbound","outbound"]},"summary":{"type":"string","maxLength":500},"body":{"type":"string","maxLength":20000},"occurred_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"external_ref":{"type":"string","maxLength":500},"set_last_contact":{"default":true,"type":"boolean"},"next_follow_up_at":{"anyOf":[{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},{"type":"null"}]}},"required":["client_id","channel","direction","summary"]} } }
       responses:
         "201":
           description: Success
@@ -272,11 +297,12 @@ paths:
       summary: "List contracts"
       x-required-scope: read
       parameters:
-        - { name: status, in: query, schema: { type: string } }
-        - { name: client_id, in: query, schema: { type: string } }
-        - { name: gig_id, in: query, schema: { type: string } }
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, required: false, schema: {"default":50,"type":"integer","minimum":1,"maximum":200} }
+        - { name: cursor, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: updated_since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
+        - { name: status, in: query, required: false, schema: {"type":"string","enum":["draft","sent","signed","void"]} }
+        - { name: client_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: gig_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
       responses:
         "200":
           description: Success
@@ -292,6 +318,8 @@ paths:
       summary: "Draw up a contract from a gig"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"gig_id":{"type":"string","minLength":1},"invoice_id":{"type":"string"},"title":{"type":"string","maxLength":500},"fee":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"deposit_type":{"type":"string","enum":["percent","flat"]},"deposit_value":{"type":"number","minimum":0,"maximum":10000000},"overtime_rate":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"cancel_days":{"type":"integer","minimum":0,"maximum":365},"cancel_percent":{"type":"number","minimum":0,"maximum":100},"hotel_required":{"type":"boolean"},"sections":{"maxItems":40,"type":"array","items":{"type":"object","properties":{"heading":{"type":"string","maxLength":500},"body":{"type":"string","maxLength":20000}},"required":["heading","body"]}},"approved_by":{"type":"string","const":"rohan"}},"required":["gig_id"]} } }
       responses:
         "201":
           description: Success
@@ -322,6 +350,8 @@ paths:
       summary: "Change an unsigned contract"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"invoice_id":{"type":"string"},"title":{"type":"string","maxLength":500},"fee":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"deposit_type":{"type":"string","enum":["percent","flat"]},"deposit_value":{"type":"number","minimum":0,"maximum":10000000},"overtime_rate":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"cancel_days":{"type":"integer","minimum":0,"maximum":365},"cancel_percent":{"type":"number","minimum":0,"maximum":100},"hotel_required":{"type":"boolean"},"sections":{"maxItems":40,"type":"array","items":{"type":"object","properties":{"heading":{"type":"string","maxLength":500},"body":{"type":"string","maxLength":20000}},"required":["heading","body"]}},"approved_by":{"type":"string","const":"rohan"}}} } }
       responses:
         "200":
           description: Success
@@ -339,6 +369,8 @@ paths:
       summary: "Send a contract for signature (send scope + approval)"
       x-required-scope: send
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"approved_by":{"type":"string","const":"rohan"},"channel":{"default":"other","type":"string","enum":["instagram","text","email","call","in_person","other"]}}} } }
       responses:
         "200":
           description: Success
@@ -382,10 +414,11 @@ paths:
       summary: "Follow-ups whose date has arrived, with full context"
       x-required-scope: read
       parameters:
-        - { name: before, in: query, schema: { type: string } }
+        - { name: before, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
       responses:
         "200":
           description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
         "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -398,15 +431,16 @@ paths:
       summary: "List gigs and enquiries"
       x-required-scope: read
       parameters:
-        - { name: status, in: query, schema: { type: string } }
-        - { name: client_id, in: query, schema: { type: string } }
-        - { name: date_from, in: query, schema: { type: string } }
-        - { name: date_to, in: query, schema: { type: string } }
-        - { name: search, in: query, schema: { type: string } }
-        - { name: needs_approval, in: query, schema: { type: string } }
-        - { name: updated_since, in: query, schema: { type: string } }
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, required: false, schema: {"default":50,"type":"integer","minimum":1,"maximum":200} }
+        - { name: cursor, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: updated_since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
+        - { name: status, in: query, required: false, schema: {"type":"string","enum":["inquiry","hold","booked","completed","cancelled"]} }
+        - { name: client_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: date_from, in: query, required: false, schema: {"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"} }
+        - { name: date_to, in: query, required: false, schema: {"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"} }
+        - { name: search, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: needs_approval, in: query, required: false, schema: {"anyOf":[{"type":"boolean"},{"type":"string","enum":["0","1","true","false","yes","no"]}]} }
+        - { name: include_deleted, in: query, required: false, schema: {"anyOf":[{"type":"boolean"},{"type":"string","enum":["0","1","true","false","yes","no"]}]} }
       responses:
         "200":
           description: Success
@@ -423,6 +457,8 @@ paths:
       description: "Creating one as booked requires approved_by \"rohan\" or an admin key."
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"client_id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1,"maxLength":200},"date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"end_date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"type":{"type":"string","maxLength":500},"status":{"type":"string","enum":["inquiry","hold","booked","completed","cancelled"]},"start_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"end_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"venue":{"type":"string","maxLength":500},"address":{"type":"string","maxLength":500},"guest_count":{"anyOf":[{"type":"string","maxLength":20},{"type":"number"}]},"fee":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"needs":{"type":"string","maxLength":20000},"notes":{"type":"string","maxLength":20000},"schedule":{"maxItems":40,"type":"array","items":{"type":"object","properties":{"date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"name":{"type":"string","maxLength":500},"start_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"end_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"venue":{"type":"string","maxLength":500}},"required":["date","name"]}},"expenses":{"maxItems":100,"type":"array","items":{"type":"object","properties":{"category":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"amount":{"type":"number","minimum":0,"maximum":10000000}},"required":["amount"]}},"lead_source":{"type":"string","enum":["referral","text","instagram","email","website","other"]},"referrer_name":{"type":"string","maxLength":500},"channel_handle":{"type":"string","maxLength":500},"inquiry_received_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"hold_expires_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"decision_deadline":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"next_follow_up_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"travel_miles":{"type":"number","minimum":0,"maximum":10000},"travel_fee":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"load_in_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"load_in_contact":{"type":"string","maxLength":500},"setup_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"balance_due_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"deposit_amount":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"approved_by":{"type":"string","const":"rohan"},"allow_duplicate":{"type":"boolean"}},"required":["client_id","title","date"]} } }
       responses:
         "201":
           description: Success
@@ -439,7 +475,6 @@ paths:
     delete:
       summary: "Soft-delete a gig (admin)"
       x-required-scope: admin
-      x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
           description: Success
@@ -468,6 +503,8 @@ paths:
       description: "Status transitions are validated. Booking needs approval; un-booking needs an admin key."
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":200},"client_id":{"type":"string","minLength":1},"date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"end_date":{"anyOf":[{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},{"type":"null"}]},"type":{"type":"string","maxLength":500},"status":{"type":"string","enum":["inquiry","hold","booked","completed","cancelled"]},"start_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"end_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"venue":{"type":"string","maxLength":500},"address":{"type":"string","maxLength":500},"guest_count":{"anyOf":[{"type":"string","maxLength":20},{"type":"number"}]},"fee":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"needs":{"type":"string","maxLength":20000},"notes":{"type":"string","maxLength":20000},"schedule":{"maxItems":40,"type":"array","items":{"type":"object","properties":{"date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"name":{"type":"string","maxLength":500},"start_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"end_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"venue":{"type":"string","maxLength":500}},"required":["date","name"]}},"lead_source":{"type":"string","enum":["referral","text","instagram","email","website","other"]},"referrer_name":{"type":"string","maxLength":500},"channel_handle":{"type":"string","maxLength":500},"hold_expires_at":{"anyOf":[{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},{"type":"null"}]},"decision_deadline":{"anyOf":[{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},{"type":"null"}]},"last_contact_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"next_follow_up_at":{"anyOf":[{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},{"type":"null"}]},"travel_miles":{"type":"number","minimum":0,"maximum":10000},"travel_fee":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"load_in_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"load_in_contact":{"type":"string","maxLength":500},"setup_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"balance_due_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"deposit_amount":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"quote_status":{"type":"string","enum":["accepted","declined"]},"approved_by":{"type":"string","const":"rohan"}}} } }
       responses:
         "200":
           description: Success
@@ -482,7 +519,8 @@ paths:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
     post:
-      summary: "Prepare the contract and deposit invoice as drafts"
+      summary: "Prepare the contract and the invoice as drafts"
+      description: "The invoice carries the whole quote, with the deposit due stated on it. Asked again, it refreshes the same two drafts."
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
       responses:
@@ -502,6 +540,8 @@ paths:
       summary: "Send the prepared bundle (send scope + approval)"
       x-required-scope: send
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"approved_by":{"type":"string","const":"rohan"},"channel":{"default":"other","type":"string","enum":["instagram","text","email","call","in_person","other"]}}} } }
       responses:
         "200":
           description: Success
@@ -519,6 +559,8 @@ paths:
       summary: "Add a cost to a gig"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"category":{"type":"string","maxLength":500},"name":{"type":"string","maxLength":500},"amount":{"type":"number","minimum":0,"maximum":10000000}},"required":["amount"]} } }
       responses:
         "201":
           description: Success
@@ -537,6 +579,8 @@ paths:
       description: "Returns lines, subtotal, deposit and balance. Anything off the rate card, discounted or unpriced comes back needs_approval with reasons, saved as a draft. Does not send."
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"lines":{"minItems":1,"maxItems":100,"type":"array","items":{"type":"object","properties":{"package_id":{"type":"string"},"name":{"type":"string","maxLength":500},"qty":{"default":1,"type":"integer","minimum":1,"maximum":999},"unit_price":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"is_included":{"type":"boolean"}}}},"discount":{"type":"number","minimum":0,"maximum":10000000},"nonstandard_terms":{"type":"boolean"},"notes":{"type":"string","maxLength":20000}},"required":["lines"]} } }
       responses:
         "201":
           description: Success
@@ -554,6 +598,8 @@ paths:
       summary: "Send a quote (send scope + approval)"
       x-required-scope: send
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"approved_by":{"type":"string","const":"rohan"},"channel":{"default":"other","type":"string","enum":["instagram","text","email","call","in_person","other"]}}} } }
       responses:
         "200":
           description: Success
@@ -569,7 +615,7 @@ paths:
       - { name: id, in: path, required: true, schema: { type: string } }
     post:
       summary: "Restore a soft-deleted gig (admin)"
-      x-required-scope: write
+      x-required-scope: admin
       x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
@@ -587,6 +633,8 @@ paths:
       description: "The main entry point for a forwarded text or DM. Fully idempotent."
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"client":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"email":{"type":"string","minLength":3,"maxLength":254},"phone":{"type":"string","minLength":7,"maxLength":32},"channel_handle":{"type":"string","maxLength":500},"referrer_name":{"type":"string","maxLength":500},"preferred_contact":{"type":"string","enum":["email","phone","instagram","text"]}},"required":["name"]},"gig":{"type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":200},"type":{"type":"string","maxLength":500},"date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"end_date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"start_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"end_time":{"type":"string","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$"},"venue":{"type":"string","maxLength":500},"guest_count":{"anyOf":[{"type":"string","maxLength":20},{"type":"number"}]},"notes":{"type":"string","maxLength":20000}}},"lead_source":{"type":"string","enum":["referral","text","instagram","email","website","other"]},"allow_duplicate":{"type":"boolean"},"communication":{"type":"object","properties":{"channel":{"type":"string","enum":["instagram","text","email","call","in_person","other"]},"direction":{"default":"inbound","type":"string","enum":["inbound","outbound"]},"summary":{"type":"string","maxLength":500},"body":{"type":"string","maxLength":20000},"occurred_at":{"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"},"external_ref":{"type":"string","maxLength":500}},"required":["channel","summary"]}},"required":["client","lead_source"]} } }
       responses:
         "201":
           description: Success
@@ -602,13 +650,13 @@ paths:
       summary: "List invoices"
       x-required-scope: read
       parameters:
-        - { name: status, in: query, schema: { type: string } }
-        - { name: client_id, in: query, schema: { type: string } }
-        - { name: gig_id, in: query, schema: { type: string } }
-        - { name: overdue, in: query, schema: { type: string } }
-        - { name: updated_since, in: query, schema: { type: string } }
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, required: false, schema: {"default":50,"type":"integer","minimum":1,"maximum":200} }
+        - { name: cursor, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: updated_since, in: query, required: false, schema: {"type":"string","format":"date-time","pattern":"^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"} }
+        - { name: status, in: query, required: false, schema: {"type":"string","enum":["draft","sent","partial","overdue","paid"]} }
+        - { name: client_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: gig_id, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: overdue, in: query, required: false, schema: {"anyOf":[{"type":"boolean"},{"type":"string","enum":["0","1","true","false","yes","no"]}]} }
       responses:
         "200":
           description: Success
@@ -624,6 +672,8 @@ paths:
       summary: "Raise an invoice"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"client_id":{"type":"string","minLength":1},"gig_id":{"type":"string"},"number":{"type":"string","maxLength":40},"status":{"type":"string","enum":["draft","sent"]},"issue_date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"due_date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"tax_rate":{"type":"number","minimum":0,"maximum":100},"notes":{"type":"string","maxLength":20000},"hotel_clause":{"type":"boolean"},"items":{"minItems":1,"maxItems":200,"type":"array","items":{"type":"object","properties":{"section":{"type":"string","maxLength":500},"name":{"type":"string","minLength":1,"maxLength":200},"package_id":{"type":"string"},"qty":{"default":1,"type":"number","exclusiveMinimum":0,"maximum":9999},"price":{"type":"number","minimum":0,"maximum":10000000},"is_included":{"type":"boolean"},"included_in_package_id":{"type":"string"},"includes":{"maxItems":50,"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":500},"qty":{"default":1,"type":"integer","minimum":1,"maximum":999}},"required":["name"]}}}}},"discounts":{"maxItems":20,"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":500},"amount":{"type":"number","minimum":0,"maximum":10000000}},"required":["name","amount"]}},"from_quote":{"type":"boolean"},"approved_by":{"type":"string","const":"rohan"}},"required":["client_id"]} } }
       responses:
         "201":
           description: Success
@@ -640,7 +690,6 @@ paths:
     delete:
       summary: "Soft-delete an invoice with no payments (admin)"
       x-required-scope: admin
-      x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
           description: Success
@@ -665,9 +714,12 @@ paths:
         "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
     patch:
-      summary: "Change an invoice's status, dates or notes"
+      summary: "Change an invoice"
+      description: "Items, discounts and tax can change only while it is an unpaid draft. Moving a draft to sent goes through the send gate."
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"status":{"type":"string","enum":["draft","sent","paid"]},"issue_date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"due_date":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"notes":{"type":"string","maxLength":20000},"gig_id":{"type":["string","null"]},"items":{"minItems":1,"maxItems":200,"type":"array","items":{"type":"object","properties":{"section":{"type":"string","maxLength":500},"name":{"type":"string","minLength":1,"maxLength":200},"package_id":{"type":"string"},"qty":{"default":1,"type":"number","exclusiveMinimum":0,"maximum":9999},"price":{"type":"number","minimum":0,"maximum":10000000},"is_included":{"type":"boolean"},"included_in_package_id":{"type":"string"},"includes":{"maxItems":50,"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":500},"qty":{"default":1,"type":"integer","minimum":1,"maximum":999}},"required":["name"]}}}}},"discounts":{"maxItems":20,"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":500},"amount":{"type":"number","minimum":0,"maximum":10000000}},"required":["name","amount"]}},"tax_rate":{"type":"number","minimum":0,"maximum":100},"method":{"type":"string","enum":["venmo","zelle","check","cash","card","other"]},"approved_by":{"type":"string","const":"rohan"}}} } }
       responses:
         "200":
           description: Success
@@ -685,8 +737,27 @@ paths:
       summary: "Record a payment or deposit"
       x-required-scope: write
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"amount":{"type":"number","exclusiveMinimum":0,"maximum":10000000},"method":{"default":"other","type":"string","enum":["venmo","zelle","check","cash","card","other"]},"received_at":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"},"note":{"type":"string","maxLength":500}},"required":["amount"]} } }
       responses:
         "201":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/invoices/{id}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Restore a soft-deleted invoice (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      responses:
+        "200":
           description: Success
         "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -702,6 +773,8 @@ paths:
       summary: "Send an invoice (send scope + approval)"
       x-required-scope: send
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"approved_by":{"type":"string","const":"rohan"},"channel":{"default":"other","type":"string","enum":["instagram","text","email","call","in_person","other"]}}} } }
       responses:
         "200":
           description: Success
@@ -731,12 +804,13 @@ paths:
       summary: "What actually needs Rohan, worst first"
       x-required-scope: read
       parameters:
-        - { name: severity, in: query, schema: { type: string } }
-        - { name: kind, in: query, schema: { type: string } }
-        - $ref: '#/components/parameters/Limit'
+        - { name: severity, in: query, required: false, schema: {"type":"string","enum":["critical","high","medium","low"]} }
+        - { name: kind, in: query, required: false, schema: {"type":"string","maxLength":200} }
+        - { name: limit, in: query, required: false, schema: {"type":"integer","minimum":1,"maximum":200} }
       responses:
         "200":
           description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
         "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -749,11 +823,12 @@ paths:
       summary: "The rate card"
       x-required-scope: read
       parameters:
-        - { name: active, in: query, schema: { type: string } }
-        - { name: event_type, in: query, schema: { type: string } }
+        - { name: active, in: query, required: false, schema: {"anyOf":[{"type":"boolean"},{"type":"string","enum":["0","1","true","false","yes","no"]}]} }
+        - { name: event_type, in: query, required: false, schema: {"type":"string","maxLength":200} }
       responses:
         "200":
           description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
         "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -763,8 +838,10 @@ paths:
         "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
     post:
       summary: "Add a package (admin)"
-      x-required-scope: write
+      x-required-scope: admin
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"description":{"type":"string","maxLength":20000},"price":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"pricing_status":{"type":"string","enum":["set","tbd","included"]},"is_included":{"type":"boolean"},"included_in_package_id":{"type":"string"},"standalone_price":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"event_types":{"maxItems":20,"type":"array","items":{"type":"string","maxLength":500}},"active":{"type":"boolean"},"sort_order":{"type":"integer","minimum":0,"maximum":9999},"qty":{"type":"integer","minimum":1,"maximum":999},"includes":{"maxItems":50,"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":500},"qty":{"default":1,"type":"integer","minimum":1,"maximum":999}},"required":["name"]}}},"required":["name"]} } }
       responses:
         "201":
           description: Success
@@ -781,7 +858,6 @@ paths:
     delete:
       summary: "Soft-delete a package (admin)"
       x-required-scope: admin
-      x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
           description: Success
@@ -794,7 +870,26 @@ paths:
         "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
     patch:
       summary: "Change a package (admin)"
-      x-required-scope: write
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":200},"description":{"type":"string","maxLength":20000},"price":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"pricing_status":{"type":"string","enum":["set","tbd","included"]},"is_included":{"type":"boolean"},"included_in_package_id":{"type":"string"},"standalone_price":{"anyOf":[{"type":"number","minimum":0,"maximum":10000000},{"type":"null"}]},"event_types":{"maxItems":20,"type":"array","items":{"type":"string","maxLength":500}},"active":{"type":"boolean"},"sort_order":{"type":"integer","minimum":0,"maximum":9999},"qty":{"type":"integer","minimum":1,"maximum":999},"includes":{"maxItems":50,"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":500},"qty":{"default":1,"type":"integer","minimum":1,"maximum":999}},"required":["name"]}}}} } }
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/packages/{id}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Restore a soft-deleted package (admin)"
+      x-required-scope: admin
       x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
@@ -824,6 +919,61 @@ paths:
       summary: "Change settings (admin). Invoice and contract counters cannot be reset here."
       x-required-scope: admin
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"business_name":{"type":"string","maxLength":500},"owner_name":{"type":"string","maxLength":500},"email":{"type":"string","minLength":3,"maxLength":254},"phone":{"type":"string","minLength":7,"maxLength":32},"deposit":{"type":"object","properties":{"type":{"type":"string","enum":["percent","flat"]},"value":{"type":"number","minimum":0,"maximum":10000000}},"required":["type","value"]},"address":{"type":"string","maxLength":500},"hotel_text":{"type":"string","maxLength":20000},"hotel_required":{"type":"boolean"},"scheduled_jobs_enabled":{"type":"boolean"},"overtime_rate":{"type":"number","minimum":0,"maximum":10000000},"cancel_days":{"type":"integer","minimum":0,"maximum":365},"cancel_percent":{"type":"number","minimum":0,"maximum":100},"payment_methods":{"maxItems":10,"type":"array","items":{"type":"string","maxLength":500}},"payment_instructions":{"type":"string","maxLength":20000},"default_due_days":{"type":"integer","minimum":0,"maximum":365},"invoice_prefix":{"type":"string","maxLength":10},"contract_prefix":{"type":"string","maxLength":10},"follow_up_cadence":{"type":"object","properties":{"inquiry_days":{"minItems":1,"maxItems":10,"type":"array","items":{"type":"integer","minimum":0,"maximum":365}}},"required":["inquiry_days"]},"stale_inquiry_days":{"type":"integer","minimum":1,"maximum":365},"hold_duration_days":{"type":"integer","minimum":1,"maximum":365},"require_approval_to_send":{"type":"boolean"},"tax_rate":{"type":"number","minimum":0,"maximum":100},"calendly_url":{"type":"string","maxLength":500},"public_inquiries_enabled":{"type":"boolean"}}} } }
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/templates:
+    get:
+      summary: "Message templates, with the variables each one uses"
+      x-required-scope: read
+      responses:
+        "200":
+          description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/templates/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    patch:
+      summary: "Reword a template (admin)"
+      x-required-scope: admin
+      x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"subject":{"type":"string","minLength":1,"maxLength":500},"body":{"type":"string","minLength":1,"maxLength":20000}},"required":["subject","body"]} } }
+      responses:
+        "200":
+          description: Success
+        "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "404": { description: "No such record", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "409": { description: "Duplicate, or an Idempotency-Key reused with a different body", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "422": { description: "A business rule said no — including an approval gate", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        "429": { description: "Rate limited; see Retry-After", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /api/v1/templates/{id}/preview:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: "Fill in a template for a client, gig, invoice or contract. Never sends."
+      x-required-scope: read
+      x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"client_id":{"type":"string"},"gig_id":{"type":"string"},"invoice_id":{"type":"string"},"contract_id":{"type":"string"},"variables":{"type":"object","propertyNames":{"type":"string","maxLength":50},"additionalProperties":{"type":"string","maxLength":2000}}}} } }
       responses:
         "200":
           description: Success
@@ -841,6 +991,7 @@ paths:
       responses:
         "200":
           description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
         "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -852,6 +1003,8 @@ paths:
       summary: "Subscribe to events (admin). The signing secret is shown once."
       x-required-scope: admin
       x-idempotency: Accepts an Idempotency-Key header.
+      requestBody:
+        content: { application/json: { schema: {"type":"object","properties":{"url":{"type":"string","maxLength":500,"format":"uri"},"events":{"minItems":1,"type":"array","items":{"type":"string","enum":["inquiry.created","gig.status_changed","hold.expiring","quote.sent","contract.sent","contract.signed","invoice.sent","invoice.paid","invoice.overdue","follow_up.due","client.contact_updated"]}},"secret":{"type":"string","minLength":16,"maxLength":200},"active":{"default":true,"type":"boolean"}},"required":["url","events"]} } }
       responses:
         "201":
           description: Success
@@ -869,6 +1022,7 @@ paths:
       responses:
         "200":
           description: Success
+          content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } }
         "400": { description: "Validation failed; `fields` names what", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "401": { description: "No key, unknown key, or revoked key", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         "403": { description: "The key lacks the required scope", content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -882,7 +1036,6 @@ paths:
     delete:
       summary: "Remove a subscription (admin)"
       x-required-scope: admin
-      x-idempotency: Accepts an Idempotency-Key header.
       responses:
         "200":
           description: Success

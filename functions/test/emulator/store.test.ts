@@ -6,21 +6,18 @@
    subcollection queries, serverTimestamp, and the fact that a failed
    transaction really does write nothing.
 
-   SKIPPED automatically when FIRESTORE_EMULATOR_HOST is not set, so
-   `npm test` works with or without the emulator running. */
+   Run with `npm run test:emulator`. */
 
 import test from "node:test";
 import assert from "node:assert/strict";
 
-const EMULATOR = process.env.FIRESTORE_EMULATOR_HOST;
-const skip = EMULATOR ? false : "FIRESTORE_EMULATOR_HOST is not set — run npm run test:emulator";
 
-import { seedAccount, KEYS, NOW, UID, OTHER_UID } from "./fixtures";
-import { hashKey } from "../src/http/auth";
-import { handle, resetRateLimits, type ApiRequest } from "../src/http/router";
-import { resetTouchCache } from "../src/http/auth";
-import type { Store } from "../src/store";
-import type { ApiKeyRecord } from "../src/types";
+import { seedAccount, KEYS, NOW, UID, OTHER_UID } from "../fixtures";
+import { hashKey } from "../../src/http/auth";
+import { handle, resetRateLimits, type ApiRequest } from "../../src/http/router";
+import { resetTouchCache } from "../../src/http/auth";
+import type { Store } from "../../src/store";
+import type { ApiKeyRecord } from "../../src/types";
 
 let store: Store;
 let reset: () => Promise<void>;
@@ -31,7 +28,7 @@ async function setup() {
   for (const app of getApps()) await deleteApp(app);
   initializeApp({ projectId: "djcf-emulator-test" });
   const db = getFirestore();
-  const { FirestoreStore } = await import("../src/firestoreStore");
+  const { FirestoreStore } = await import("../../src/firestoreStore");
   store = new FirestoreStore(db);
 
   const key = (value: string, name: string, scopes: string[], uid = UID, revoked = false): ApiKeyRecord => ({
@@ -83,7 +80,7 @@ async function call(method: string, path: string, o: { key?: string; body?: unkn
   return handle(req, { store, now: () => NOW });
 }
 
-test("emulator suite", { skip }, async t => {
+test("emulator suite", async t => {
   await setup();
 
   await t.test("reads come back from real Firestore", async () => {

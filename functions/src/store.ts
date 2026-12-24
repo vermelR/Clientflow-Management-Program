@@ -29,7 +29,11 @@ export interface Store {
   patchKey(hash: string, patch: Partial<ApiKeyRecord>): Promise<void>;
 
   getIdempotency(uid: string, key: string): Promise<IdempotencyRecord | null>;
-  putIdempotency(record: IdempotencyRecord): Promise<void>;
+
+  /** The account together with a token identifying exactly this revision. */
+  readVersioned(uid: string): Promise<VersionedAccount | null>;
+  /** Writes everything a request produced, or none of it. See Batch. */
+  commit(uid: string, batch: Batch): Promise<CommitResult>;
 
   appendAudit(uid: string, entry: AuditEntry): Promise<void>;
   listAudit(uid: string, opts: { since?: string; resource?: string; actor?: string; limit: number; cursor?: string }): Promise<ListPage<AuditEntry>>;
@@ -41,8 +45,41 @@ export interface Store {
   putWebhook(uid: string, sub: WebhookSubscription): Promise<void>;
   deleteWebhook(uid: string, id: string): Promise<void>;
   putDelivery(uid: string, delivery: WebhookDelivery): Promise<void>;
+  /** Creates the delivery only if its id is new; false means already handled. */
+  claimDelivery(uid: string, delivery: WebhookDelivery): Promise<boolean>;
   listDeliveries(uid: string, opts: { limit: number }): Promise<WebhookDelivery[]>;
+  /** Deliveries, across every account, whose next attempt is due. */
+  dueDeliveries(now: string, limit: number): Promise<{ uid: string; delivery: WebhookDelivery }[]>;
 }
+
+export interface VersionedAccount { account: Account; version: string }
+
+/** A document a client's own page reads: a live quote, invoice or contract. */
+export interface PublicDoc {
+  collection: "shared" | "contracts";
+  id: string;
+  body: Record<string, unknown>;
+  /** Contracts merge, so a republish can never wipe a client's signature. */
+  merge: boolean;
+}
+
+/** Everything one request wants to write. It lands in a single
+    transaction, so a retry can never find half of an earlier attempt. */
+export interface Batch {
+  account?: { value: Account; baseVersion: string };
+  communications: Communication[];
+  audit: AuditEntry[];
+  publicDocs: PublicDoc[];
+  webhooks: { put: WebhookSubscription[]; remove: string[] };
+  idempotency?: IdempotencyRecord;
+}
+
+export type CommitResult =
+  | { ok: true }
+  /** Someone else wrote the account since it was read: run again. */
+  | { ok: false; reason: "stale" }
+  /** A twin of this request committed first: return its answer. */
+  | { ok: false; reason: "replay"; record: IdempotencyRecord };
 
 /* ------------------------------------------------------------------ */
 /* In-memory implementation, used by every test and by the MCP smoke   */
@@ -64,6 +101,8 @@ export class MemoryStore implements Store {
   communications = new Map<string, Communication[]>();
   webhooks = new Map<string, WebhookSubscription[]>();
   deliveries = new Map<string, WebhookDelivery[]>();
+  publicDocs = new Map<string, Record<string, unknown>>();
+  versions = new Map<string, number>();
   /** Bumped on every committed account write; lets tests assert reads never write. */
   accountWrites = 0;
 
@@ -81,9 +120,48 @@ export class MemoryStore implements Store {
     if (!live) throw new ApiError("not_found", "That key's account has no data yet.");
     const draft = clone(live);
     const result = mutate(draft);           // throws ⇒ nothing is committed
-    this.accounts.set(uid, draft);
-    this.accountWrites++;
+    this.accounts.set(uid, clone(draft));
+    this.bump(uid);
     return result;
+  }
+
+  private bump(uid: string) {
+    this.versions.set(uid, (this.versions.get(uid) ?? 0) + 1);
+    this.accountWrites++;
+  }
+
+  async readVersioned(uid: string) {
+    const account = await this.readAccount(uid);
+    return account ? { account, version: String(this.versions.get(uid) ?? 0) } : null;
+  }
+
+  async commit(uid: string, batch: Batch): Promise<CommitResult> {
+    // Synchronous from here on, which is what makes it atomic.
+    if (batch.idempotency) {
+      const seen = this.idempotency.get(`${uid}:${batch.idempotency.key}`);
+      if (seen && Date.parse(seen.expiresAt) >= Date.now()) {
+        return { ok: false, reason: "replay", record: clone(seen) };
+      }
+    }
+    if (batch.account) {
+      if (String(this.versions.get(uid) ?? 0) !== batch.account.baseVersion) return { ok: false, reason: "stale" };
+      this.accounts.set(uid, clone(batch.account.value));
+      this.bump(uid);
+    }
+    const push = <T>(map: Map<string, T[]>, rows: T[]) => {
+      if (rows.length) map.set(uid, [...(map.get(uid) ?? []), ...rows.map(clone)]);
+    };
+    push(this.audit, batch.audit);
+    push(this.communications, batch.communications);
+    for (const doc of batch.publicDocs) {
+      const path = `${doc.collection}/${doc.id}`;
+      this.publicDocs.set(path, { ...(doc.merge ? this.publicDocs.get(path) : {}), ...clone(doc.body) });
+    }
+    let subs = (this.webhooks.get(uid) ?? []).filter(s => !batch.webhooks.remove.includes(s.id));
+    for (const sub of batch.webhooks.put) subs = [...subs.filter(s => s.id !== sub.id), clone(sub)];
+    this.webhooks.set(uid, subs);
+    if (batch.idempotency) this.idempotency.set(`${uid}:${batch.idempotency.key}`, clone(batch.idempotency));
+    return { ok: true };
   }
 
   async findKeyByHash(hash: string) { return clone(this.keys.get(hash) ?? null); }
@@ -99,9 +177,6 @@ export class MemoryStore implements Store {
     if (!rec) return null;
     if (Date.parse(rec.expiresAt) < Date.now()) { this.idempotency.delete(`${uid}:${key}`); return null; }
     return clone(rec);
-  }
-  async putIdempotency(record: IdempotencyRecord) {
-    this.idempotency.set(`${record.uid}:${record.key}`, clone(record));
   }
 
   async appendAudit(uid: string, entry: AuditEntry) {
@@ -141,9 +216,19 @@ export class MemoryStore implements Store {
     this.webhooks.set(uid, (this.webhooks.get(uid) ?? []).filter(s => s.id !== id));
   }
   async putDelivery(uid: string, delivery: WebhookDelivery) {
-    const list = this.deliveries.get(uid) ?? [];
+    const list = (this.deliveries.get(uid) ?? []).filter(d => d.id !== delivery.id);
     list.push(clone(delivery));
     this.deliveries.set(uid, list);
+  }
+  async claimDelivery(uid: string, delivery: WebhookDelivery) {
+    if ((this.deliveries.get(uid) ?? []).some(d => d.id === delivery.id)) return false;
+    await this.putDelivery(uid, delivery);
+    return true;
+  }
+  async dueDeliveries(now: string, limit: number) {
+    return [...this.deliveries].flatMap(([uid, list]) => list
+      .filter(d => d.status === "pending" && (d.nextAttemptAt ?? "") <= now)
+      .map(delivery => ({ uid, delivery: clone(delivery) }))).slice(0, limit);
   }
   async listDeliveries(uid: string, opts: { limit: number }) {
     return (this.deliveries.get(uid) ?? []).slice(-opts.limit).map(clone);

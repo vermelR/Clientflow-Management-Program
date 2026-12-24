@@ -1,33 +1,28 @@
 #!/usr/bin/env node
-/* Entry point for an MCP client configured with a command.
+/* For MCP clients that start a command rather than call a URL.
 
-   Reads DJCF_API_KEY and the Firebase project from the environment;
-   never takes a key on the command line, where it would land in shell
-   history and process listings. */
+   It passes each message to the deployed API's /mcp endpoint, so this
+   machine holds nothing but an API key — no Firebase credentials. The
+   key comes from the environment, never the command line, where it would
+   land in shell history and process listings. */
 
-import { serveStdio } from "./server";
+import { serveStdio, type JsonRpcResponse } from "./server";
 
 async function main() {
-  const apiKey = process.env.DJCF_API_KEY;
-  if (!apiKey) {
-    process.stderr.write("DJCF_API_KEY is not set. See docs/MCP.md.\n");
+  const key = process.env.DJCF_API_KEY, base = process.env.DJCF_API_URL?.replace(/\/+$/, "");
+  if (!key || !base) {
+    process.stderr.write("Set DJCF_API_KEY and DJCF_API_URL (ending in /api/v1). See docs/MCP.md.\n");
     process.exit(2);
   }
-
-  const { initializeApp, applicationDefault, getApps } = await import("firebase-admin/app");
-  const { getFirestore } = await import("firebase-admin/firestore");
-  if (!getApps().length) {
-    initializeApp({
-      credential: applicationDefault(),
-      projectId: process.env.GOOGLE_CLOUD_PROJECT ?? process.env.DJCF_PROJECT_ID,
+  await serveStdio(async req => {
+    const res = await fetch(`${base}/mcp`, {
+      method: "POST", body: JSON.stringify(req), signal: AbortSignal.timeout(60_000),
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${key}` },
     });
-  }
-  const { FirestoreStore } = await import("../firestoreStore");
-
-  await serveStdio({
-    store: new FirestoreStore(getFirestore()),
-    apiKey,
-    enableSendTools: process.env.DJCF_ENABLE_SEND_TOOLS === "true",
+    if (res.status === 202) return null;
+    const body = await res.json() as JsonRpcResponse & { error?: { code: unknown; message: string } };
+    if (body.jsonrpc) return body;
+    return { jsonrpc: "2.0", id: req.id ?? null, error: { code: -32000, message: `${body.error?.code}: ${body.error?.message}` } };
   });
 }
 

@@ -29,6 +29,15 @@ export function seedAccount(): Account {
       nextContractNumber: 4,
       defaultDueDays: 14,
       paymentInstructions: "Venmo, Zelle or check.",
+      contractTemplate: {
+        title: "DJ Services Agreement",
+        sections: [
+          { heading: "Parties", body: "{{businessName}} and {{clientName}} agree as follows on {{agreementDate}}." },
+          { heading: "Event", body: "{{eventTitle}}\n{{eventSchedule}}\n{{eventVenues}}" },
+          { heading: "Fee", body: "The fee is {{fee}}. A deposit of {{depositPercent}} secures the date. Overtime is {{overtimeRate}} an hour.\n{{invoiceRef}}" },
+          { heading: "Cancellation", body: "Free up to {{cancelWindow}} before, then {{cancelPercent}} of the fee." },
+        ],
+      },
       // Deliberately absent: `deposit`. The default (25% percent) must
       // apply without it, which is what the live account looks like.
     },

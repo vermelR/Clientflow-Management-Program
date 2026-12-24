@@ -19,19 +19,22 @@ export interface McpTool {
   inputSchema: Record<string, unknown>;
   /** Whether this tool is offered at all. Send/book tools are off by default. */
   enabledByDefault: boolean;
+  /** Changes something, so it takes an idempotency_key. */
+  writes?: boolean;
   run: (ctx: Ctx, args: Record<string, unknown>) => Promise<unknown>;
   example?: Record<string, unknown>;
 }
 
 const str = (description: string) => ({ type: "string", description });
 const num = (description: string) => ({ type: "number", description });
+const int = (description: string) => ({ type: "integer", description });
 const bool = (description: string) => ({ type: "boolean", description });
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
   type: "object", properties, required, additionalProperties: false,
 });
 
-export const TOOLS: McpTool[] = [
+const CATALOGUE: McpTool[] = [
   {
     name: "search_clients",
     description: "Find clients by name, email, company or Instagram handle. Use this before creating anyone, to avoid a duplicate.",
@@ -39,14 +42,11 @@ export const TOOLS: McpTool[] = [
       search: str("Text to match against name, email, company or handle."),
       lead_source: { ...str("Filter by where they came from."), enum: ["referral", "text", "instagram", "email", "website", "other"] },
       has_email: bool("Only clients who do (true) or do not (false) have an email on file."),
-      limit: num("Up to 200. Default 50."),
+      limit: int("Up to 200. Default 50."),
     }),
     enabledByDefault: true,
     example: { search: "verma" },
-    run: (ctx, a) => clients.listClients(ctx, {
-      search: a.search as string, lead_source: a.lead_source as string,
-      has_email: a.has_email as boolean, limit: (a.limit as number) ?? 50,
-    }),
+    run: (ctx, a) => clients.listClients(ctx, a),
   },
   {
     name: "get_client",
@@ -114,7 +114,7 @@ export const TOOLS: McpTool[] = [
         summary: str("One line on what they said."),
         body: str("The message itself, if worth keeping."),
       }, ["channel", "summary"]),
-      idempotency_key: str("Any stable string. Send the same one if you retry."),
+      allow_duplicate: bool("True only if this client really is asking about a second event of the same kind on the same date."),
     }, ["client", "lead_source"]),
     enabledByDefault: true,
     example: {
@@ -134,14 +134,10 @@ export const TOOLS: McpTool[] = [
       date_from: str("YYYY-MM-DD — gigs ending on or after this."),
       date_to: str("YYYY-MM-DD — gigs starting on or before this."),
       needs_approval: bool("Only gigs flagged for Rohan."),
-      limit: num("Up to 200. Default 50."),
+      limit: int("Up to 200. Default 50."),
     }),
     enabledByDefault: true,
-    run: (ctx, a) => gigs.listGigs(ctx, {
-      status: a.status as never, client_id: a.client_id as string,
-      date_from: a.date_from as string, date_to: a.date_to as string,
-      needs_approval: a.needs_approval as boolean, limit: (a.limit as number) ?? 50,
-    }),
+    run: (ctx, a) => gigs.listGigs(ctx, a),
   },
   {
     name: "get_gig",
@@ -153,16 +149,19 @@ export const TOOLS: McpTool[] = [
   {
     name: "update_gig",
     description:
-      "Change a gig's details or move it along the pipeline (inquiry → hold → booked → completed). Booking requires Rohan's approval: it fails unless approved_by is \"rohan\".",
+      "Change a gig's details or move it along the pipeline (inquiry → hold, booked → completed). It cannot book: booking is Rohan's decision, made in the app.",
     inputSchema: obj({
       id: str("The gig's id."),
-      status: { ...str("New stage."), enum: ["inquiry", "hold", "booked", "completed", "cancelled"] },
+      status: { ...str("New stage."), enum: ["inquiry", "hold", "completed", "cancelled"] },
       date: str("Event date, YYYY-MM-DD."),
+      start_time: str("HH:MM, 24-hour."),
+      end_time: str("HH:MM, 24-hour. Earlier than the start means the next morning."),
       venue: str("Venue."),
-      fee: num("Agreed fee in dollars."),
+      guest_count: str("Headcount."),
+      fee: num("Fee in dollars. Anything that is not a rate-card price is flagged for Rohan."),
       next_follow_up_at: str("ISO 8601 timestamp for the next nudge."),
+      hold_expires_at: str("ISO 8601 timestamp when a hold lapses."),
       notes: str("Notes."),
-      approved_by: { ...str('Must be "rohan" to book.'), enum: ["rohan"] },
     }, ["id"]),
     enabledByDefault: true,
     run: (ctx, a) => {
@@ -177,7 +176,7 @@ export const TOOLS: McpTool[] = [
       date: str("YYYY-MM-DD."),
       start: str("HH:MM, 24-hour."),
       end: str("HH:MM, 24-hour."),
-      buffer_minutes: num("Setup/load-out either side. 90 is a sensible default for a full rig."),
+      buffer_minutes: int("Setup/load-out either side. 90 is a sensible default for a full rig."),
     }, ["date"]),
     enabledByDefault: true,
     example: { date: "2027-11-20", start: "18:00", end: "23:30", buffer_minutes: 90 },
@@ -191,7 +190,7 @@ export const TOOLS: McpTool[] = [
       event_type: str("Narrow to a kind of event, e.g. Wedding."),
     }),
     enabledByDefault: true,
-    run: (ctx, a) => catalog.listPackages(ctx, { active: a.active as boolean, event_type: a.event_type as string }),
+    run: (ctx, a) => catalog.listPackages(ctx, a),
   },
   {
     name: "quote_gig",
@@ -204,9 +203,9 @@ export const TOOLS: McpTool[] = [
         description: "The packages to include.",
         items: obj({
           package_id: str("The package's id from list_packages."),
-          qty: num("How many. Default 1."),
+          qty: int("How many. Default 1."),
           unit_price: num("Only to override the rate card — this always needs Rohan's approval."),
-        }),
+        }, ["package_id"]),
       },
       discount: num("A discount in dollars. Always needs approval."),
     }, ["gig_id", "lines"]),
@@ -217,7 +216,7 @@ export const TOOLS: McpTool[] = [
   {
     name: "prepare_booking_bundle",
     description:
-      "From an approved quote, prepare the contract and the deposit invoice as drafts, and return a checklist of what still needs Rohan before anything can go out. Prepares only — it never sends.",
+      "From a gig's saved quote, prepare the contract and the invoice (with the deposit stated on it) as drafts, and return a checklist of what still needs Rohan before anything can go out. Prepares only — it never sends.",
     inputSchema: obj({ gig_id: str("The gig to prepare.") }, ["gig_id"]),
     enabledByDefault: true,
     run: (ctx, a) => billing.prepareBookingBundle(ctx, a.gig_id as string),
@@ -228,17 +227,17 @@ export const TOOLS: McpTool[] = [
       "What actually needs Rohan: overdue invoices, unsigned contracts, stale enquiries, holds about to lapse, gigs missing an email or a fee, balances due soon, follow-ups due. Sorted worst first, each with a suggested next action. This is the one to call when asked what needs doing.",
     inputSchema: obj({
       severity: { ...str("Only this severity."), enum: ["critical", "high", "medium", "low"] },
-      limit: num("Cap the list."),
+      limit: int("Cap the list."),
     }),
     enabledByDefault: true,
-    run: (ctx, a) => ops.needsAttention(ctx, { severity: a.severity as string, limit: a.limit as number }),
+    run: (ctx, a) => ops.needsAttention(ctx, a),
   },
   {
     name: "list_follow_ups_due",
     description: "Everything whose follow-up date has arrived, each with the client, the gig, recent messages and any open invoice — enough to draft the message without another call.",
     inputSchema: obj({ before: str("ISO 8601 timestamp. Defaults to now.") }),
     enabledByDefault: true,
-    run: (ctx, a) => ops.followUpsDue(ctx, { before: a.before as string }),
+    run: (ctx, a) => ops.followUpsDue(ctx, a),
   },
   {
     name: "log_communication",
@@ -262,13 +261,10 @@ export const TOOLS: McpTool[] = [
       client_id: str("Filter by client."),
       gig_id: str("Filter by gig."),
       since: str("ISO 8601 timestamp."),
-      limit: num("Up to 200. Default 50."),
+      limit: int("Up to 200. Default 50."),
     }),
     enabledByDefault: true,
-    run: (ctx, a) => clients.listCommunications(ctx, {
-      client_id: a.client_id as string, gig_id: a.gig_id as string,
-      since: a.since as string, limit: (a.limit as number) ?? 50,
-    }),
+    run: (ctx, a) => clients.listCommunications(ctx, a),
   },
   {
     name: "get_dashboard_summary",
@@ -282,21 +278,21 @@ export const TOOLS: McpTool[] = [
 
   {
     name: "send_quote",
-    description: "Send a prepared quote to the client. Needs a key with the `send` scope AND approved_by \"rohan\".",
+    description: "Publish a quote's live link for the client. Returns the link; it does not email it. Needs a key with the `send` scope AND approved_by \"rohan\".",
     inputSchema: obj({ gig_id: str("The gig."), approved_by: { ...str('Must be "rohan".'), enum: ["rohan"] } }, ["gig_id"]),
     enabledByDefault: false,
     run: (ctx, a) => billing.sendQuote(ctx, a.gig_id as string, a),
   },
   {
     name: "send_contract",
-    description: "Send a contract for signature. Needs the `send` scope AND approved_by \"rohan\".",
+    description: "Publish a contract's signing link. Returns the link; it does not email it. Needs the `send` scope AND approved_by \"rohan\".",
     inputSchema: obj({ contract_id: str("The contract."), approved_by: { ...str('Must be "rohan".'), enum: ["rohan"] } }, ["contract_id"]),
     enabledByDefault: false,
     run: (ctx, a) => billing.sendContract(ctx, a.contract_id as string, a),
   },
   {
     name: "send_invoice",
-    description: "Send an invoice. Needs the `send` scope AND approved_by \"rohan\".",
+    description: "Publish an invoice's live link. Returns the link; it does not email it. Needs the `send` scope AND approved_by \"rohan\".",
     inputSchema: obj({ invoice_id: str("The invoice."), approved_by: { ...str('Must be "rohan".'), enum: ["rohan"] } }, ["invoice_id"]),
     enabledByDefault: false,
     run: (ctx, a) => billing.sendInvoice(ctx, a.invoice_id as string, a),
@@ -310,7 +306,45 @@ export const TOOLS: McpTool[] = [
   },
 ];
 
+const WRITES = /^(create|update|log|quote|prepare|send|mark)_/;
+
+export const TOOLS: McpTool[] = CATALOGUE.map(t => {
+  if (!WRITES.test(t.name)) return t;
+  const schema = t.inputSchema as { properties: Record<string, unknown> };
+  return {
+    ...t, writes: true,
+    inputSchema: {
+      ...schema,
+      properties: { ...schema.properties, idempotency_key: str("Any string unique to this action. Send the same one when retrying, and nothing happens twice.") },
+    },
+  };
+});
+
 /** Muse's default set: everything that prepares, nothing that sends. */
 export const defaultTools = () => TOOLS.filter(t => t.enabledByDefault);
 
 export const toolByName = (name: string) => TOOLS.find(t => t.name === name);
+
+interface Schema { type?: string; properties?: Record<string, Schema>; required?: string[]; items?: Schema; enum?: unknown[] }
+
+/** Checks arguments against a tool's own schema before anything runs. An
+    unknown argument is an error here: an agent that guesses a name should
+    hear so, not see it dropped. */
+export function argumentProblems(schema: Schema, value: unknown, at = ""): string[] {
+  const where = at || "arguments";
+  const ok = schema.type === "array" ? Array.isArray(value)
+    : schema.type === "object" ? !!value && typeof value === "object" && !Array.isArray(value)
+    : schema.type === "integer" ? Number.isInteger(value)
+    : typeof value === schema.type;
+  if (!ok) return [`${where} must be ${schema.type === "array" || schema.type === "object" || schema.type === "integer" ? "an" : "a"} ${schema.type}`];
+  if (schema.enum && !schema.enum.includes(value)) return [`${where} must be one of ${schema.enum.join(", ")}`];
+  if (schema.type === "array") return (value as unknown[]).flatMap((v, i) => argumentProblems(schema.items ?? {}, v, `${at}[${i}]`));
+  if (schema.type !== "object") return [];
+  const given = value as Record<string, unknown>, props = schema.properties ?? {};
+  const path = (k: string) => (at ? `${at}.${k}` : k);
+  return [
+    ...(schema.required ?? []).filter(k => given[k] === undefined).map(k => `${path(k)} is required`),
+    ...Object.entries(given).filter(([, v]) => v !== undefined)
+      .flatMap(([k, v]) => (Object.hasOwn(props, k) ? argumentProblems(props[k], v, path(k)) : [`${path(k)} is not a known argument`])),
+  ];
+}

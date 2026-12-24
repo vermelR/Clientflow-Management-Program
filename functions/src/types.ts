@@ -81,6 +81,14 @@ export interface Gig {
   quoteSentAt?: Instant;
   quoteStatus?: "none" | "draft" | "sent" | "accepted" | "declined";
   quoteLines?: QuoteLine[];
+  quoteDiscount?: number;        // dollars
+  quoteTaxRate?: number;         // percent, as it stood when quoted
+  createdAt?: Instant;
+  /** Why the quote itself needs a look; the fee has its own check. */
+  quoteReasons?: string[];
+  quoteShare?: { id: string; createdAt: Instant; revokedAt?: Instant };
+  /** No event date was given: `date` is only a placeholder. */
+  dateTbd?: boolean;
   holdExpiresAt?: Instant;
   decisionDeadline?: Instant;
   lastContactAt?: Instant;
@@ -98,6 +106,8 @@ export interface Gig {
   needsApprovalReasons?: string[];
   approvedBy?: Actor;
   approvedAt?: Instant;
+  /** The off-rate-card fee Rohan has said yes to, in dollars. */
+  approvedFee?: number;
   deletedAt?: Instant;
   updatedAt?: Instant;
 }
@@ -109,6 +119,7 @@ export interface InvoiceItem {
   comp: boolean;         // the stored flag; exposed as is_included
   details?: { name: string; qty: number }[];
   includedInPackageId?: string;
+  packageId?: string;    // the rate-card entry it came from
 }
 
 export interface InvoiceGroup { name: string; items: InvoiceItem[] }
@@ -138,6 +149,12 @@ export interface Invoice {
   hotelEnabled?: boolean;
   hotelText?: string;
   paidDate?: LocalDate;
+  createdAt?: Instant;
+  /** Deposit agreed when the invoice was raised. Saved, so changing the
+      deposit setting later never changes what a client was told. */
+  depositDue?: number;
+  /** Set on invoices prepared by a booking bundle. */
+  bundleGigId?: string;
   kind?: "uploaded";
   manualTotal?: number;
   share?: { id: string; createdAt: Instant; revokedAt?: Instant };
@@ -170,6 +187,10 @@ export interface Contract {
   eventId?: string;
   invoiceId?: string;
   date: LocalDate;
+  createdAt?: LocalDate;
+  /** Wording supplied through the API rather than from the template. */
+  customSections?: boolean;
+  bundleGigId?: string;
   sections?: { heading: string; body: string }[];
   terms?: ContractTerms;
   status?: "draft" | "void";
@@ -183,6 +204,7 @@ export interface Contract {
   sendRequestedBy?: Actor;
   needsApproval?: boolean;
   needsApprovalReasons?: string[];
+  approvedBy?: Actor;
   deletedAt?: Instant;
   updatedAt?: Instant;
 }
@@ -250,6 +272,12 @@ export interface Settings {
   holdDurationDays?: number;
   requireApprovalToSend?: boolean;
   publicInquiriesEnabled?: boolean;
+  scheduledJobsEnabled?: boolean;
+  hotelRequired?: boolean;
+  emailTemplates?: Record<string, { subject: string; body: string }>;
+  contractTemplate?: { title?: string; sections?: { heading?: string; body?: string }[] };
+  logoText?: string;
+  logoImg?: string;
   [key: string]: unknown;       // the app owns other keys; never drop them
 }
 
@@ -333,8 +361,12 @@ export interface WebhookDelivery {
   subscriptionId: string;
   event: string;
   eventId: string;
+  /** `pending` means another attempt is scheduled at `nextAttemptAt`. */
   status: "pending" | "delivered" | "failed";
   attempts: number;
+  /** The exact signed body, kept so a retry sends the same bytes. */
+  body?: string;
+  nextAttemptAt?: Instant;
   lastAttemptAt?: Instant;
   responseStatus?: number;
   error?: string;

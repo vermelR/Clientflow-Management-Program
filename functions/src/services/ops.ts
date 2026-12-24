@@ -1,14 +1,16 @@
 import { notFound } from "../errors";
-import { computeDashboard, computeNeedsAttention, dueFollowUps, depositRule, describeDeposit, followUpDays, holdDurationDays, requireApprovalToSend, staleInquiryDays } from "../domain";
-import { updateSettings } from "../schemas";
+import { DEFAULT_CANCEL_DAYS, DEFAULT_CANCEL_PERCENT, DEFAULT_DUE_DAYS, DEFAULT_OVERTIME_RATE, numberSetting, computeDashboard, computeNeedsAttention, dueFollowUps, depositRule, describeDeposit, followUpDays, holdDurationDays, requireApprovalToSend, staleInquiryDays } from "../domain";
+import { attentionQuery, auditQuery, followUpsQuery, updateSettings } from "../schemas";
 import { attentionOut, clientOut, contractOut, dashboardOut, gigOut, invoiceOut, packageOut, communicationOut } from "../shape";
+import { hasContractTemplate } from "../documents";
 import { toInstant } from "../time";
-import { audit, asRecord, changedFields, live, loadAccount, requireScope, today, type Ctx } from "./context";
+import { audit, asRecord, changedFields, live, loadAccount, parseBody, requireScope, today, type Ctx } from "./context";
 
 /* ---------------- "only ping Rohan when it matters" ---------------- */
 
-export async function needsAttention(ctx: Ctx, q: { severity?: string; kind?: string; limit?: number } = {}) {
+export async function needsAttention(ctx: Ctx, query: unknown = {}) {
   requireScope(ctx, "read");
+  const q = attentionQuery.parse(query);
   const account = await loadAccount(ctx);
   let items = computeNeedsAttention(account, today(ctx), ctx.now);
   if (q.severity) items = items.filter(i => i.severity === q.severity);
@@ -28,8 +30,9 @@ export async function needsAttention(ctx: Ctx, q: { severity?: string; kind?: st
 }
 
 /** Follow-ups carry enough context to draft the message without a second call. */
-export async function followUpsDue(ctx: Ctx, q: { before?: string } = {}) {
+export async function followUpsDue(ctx: Ctx, query: unknown = {}) {
   requireScope(ctx, "read");
+  const q = followUpsQuery.parse(query);
   const account = await loadAccount(ctx);
   const t = today(ctx);
   const items = dueFollowUps(account, ctx.now, q.before);
@@ -81,12 +84,12 @@ export async function getSettings(ctx: Ctx) {
       currency: s.currency ?? "USD",
       tax_rate: Number(s.taxRate) || 0,
       deposit: { type: rule.type, value: rule.value, described: describeDeposit(rule) },
-      overtime_rate: Number(s.overtimeRate) || 120,
-      cancel_days: Number(s.cancelDays) || 7,
-      cancel_percent: Number(s.cancelPercent) || 25,
+      overtime_rate: numberSetting(s.overtimeRate, DEFAULT_OVERTIME_RATE),
+      cancel_days: numberSetting(s.cancelDays, DEFAULT_CANCEL_DAYS),
+      cancel_percent: numberSetting(s.cancelPercent, DEFAULT_CANCEL_PERCENT),
       payment_methods: s.paymentMethods ?? ["Venmo", "Zelle", "Check"],
       payment_instructions: s.paymentInstructions ?? "",
-      default_due_days: Number(s.defaultDueDays) || 14,
+      default_due_days: numberSetting(s.defaultDueDays, DEFAULT_DUE_DAYS),
       invoice_prefix: s.invoicePrefix ?? "INV-",
       next_invoice_number: Number(s.nextInvoiceNumber) || 1,
       contract_prefix: s.contractPrefix ?? "AGR-",
@@ -98,13 +101,17 @@ export async function getSettings(ctx: Ctx) {
       public_inquiries_enabled: s.publicInquiriesEnabled === true,
       calendly_url: s.calendlyUrl ?? "",
       hotel_text: s.hotelText ?? "",
+      hotel_required: s.hotelRequired === true,
+      address: s.address ?? "",
+      scheduled_jobs_enabled: s.scheduledJobsEnabled === true,
+      has_contract_template: hasContractTemplate(s),
     },
   };
 }
 
 export async function patchSettings(ctx: Ctx, body: unknown) {
   requireScope(ctx, "admin");
-  const input = updateSettings.parse(body);
+  const input = parseBody(ctx, updateSettings, body);
 
   const out = await ctx.store.updateAccount(ctx.uid, account => {
     const s = account.settings ?? {};
@@ -118,7 +125,8 @@ export async function patchSettings(ctx: Ctx, body: unknown) {
       contract_prefix: "contractPrefix", stale_inquiry_days: "staleInquiryDays",
       hold_duration_days: "holdDurationDays", require_approval_to_send: "requireApprovalToSend",
       tax_rate: "taxRate", calendly_url: "calendlyUrl",
-      public_inquiries_enabled: "publicInquiriesEnabled",
+      public_inquiries_enabled: "publicInquiriesEnabled", scheduled_jobs_enabled: "scheduledJobsEnabled",
+      address: "address", hotel_text: "hotelText", hotel_required: "hotelRequired",
     };
     for (const [from, to] of Object.entries(map)) {
       const v = asRecord(input)[from];
@@ -140,8 +148,9 @@ export async function patchSettings(ctx: Ctx, body: unknown) {
 
 /* ---------------- audit log ---------------- */
 
-export async function listAudit(ctx: Ctx, q: { since?: string; resource?: string; actor?: string; limit: number; cursor?: string }) {
+export async function listAudit(ctx: Ctx, query: unknown) {
   requireScope(ctx, "read");
+  const q = auditQuery.parse(query);
   const page = await ctx.store.listAudit(ctx.uid, q);
   return {
     data: page.data.map(e => ({
@@ -156,42 +165,46 @@ export async function listAudit(ctx: Ctx, q: { since?: string; resource?: string
 
 /* ---------------- export ---------------- */
 
+/** Everything, including what has been soft-deleted. `account` is the
+    stored document itself, field for field: that is the backup. The
+    lists beside it are the same records in the API's own shape. */
 export async function exportAccount(ctx: Ctx) {
   requireScope(ctx, "admin");
   const account = await loadAccount(ctx);
   const t = today(ctx);
-  const comms = await ctx.store.listCommunications(ctx.uid, { limit: 200 });
+  const communications = [];
+  let cursor: string | undefined;
+  do {
+    const page = await ctx.store.listCommunications(ctx.uid, { limit: 500, cursor });
+    communications.push(...page.data.map(communicationOut));
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
 
   await audit(ctx, "export", "account", ctx.uid, { fields: [] });
 
+  const lists = {
+    clients: (account.clients ?? []).map(clientOut),
+    gigs: (account.events ?? []).map(g => gigOut(g, account, t)),
+    invoices: (account.invoices ?? []).map(i => invoiceOut(i, t, account.settings)),
+    contracts: (account.contracts ?? []).map(contractOut),
+    packages: (account.packages ?? []).map(packageOut),
+    communications,
+  };
   return {
     format: "djclientflow.export.v1",
     exported_at: toInstant(ctx.now),
     owner_uid: ctx.uid,
-    counts: {
-      clients: live(account.clients).length,
-      gigs: live(account.events).length,
-      invoices: live(account.invoices).length,
-      contracts: live(account.contracts).length,
-      packages: live(account.packages).length,
-      communications: comms.data.length,
-    },
+    counts: Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, v.length])),
     settings: (await getSettings(ctx)).settings,
-    clients: live(account.clients).map(clientOut),
-    gigs: live(account.events).map(g => gigOut(g, account, t)),
-    invoices: live(account.invoices).map(i => invoiceOut(i, t, account.settings)),
-    contracts: live(account.contracts).map(contractOut),
-    packages: live(account.packages).map(packageOut),
-    communications: comms.data.map(communicationOut),
-    note: comms.nextCursor
-      ? "Communications were truncated at 200; page /api/v1/communications for the rest."
-      : undefined,
+    ...lists,
+    account,
   };
 }
 
 /* ---------------- me ---------------- */
 
 export async function whoAmI(ctx: Ctx) {
+  requireScope(ctx, "read");
   const account = await ctx.store.readAccount(ctx.uid);
   if (!account) throw notFound("Account");
   const s = account.settings ?? {};

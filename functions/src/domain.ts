@@ -3,10 +3,10 @@
    is why these are the parts that are actually worth unit-testing. */
 
 import { addCents, percentOfCents, toCents, toDollars } from "./money";
-import { addDaysLocal, ageInDays, daysBetweenLocal, minutesOfDay, type Instant, type LocalDate } from "./time";
+import { addDaysLocal, ageInDays, daysBetweenLocal, localParts, minutesOfDay, type Instant, type LocalDate } from "./time";
 import type {
   Account, Contract, DepositRule, DerivedInvoiceStatus, Gig, GigStatus,
-  Invoice, InvoiceItem, Package, QuoteLine, Settings,
+  Invoice, InvoiceItem, Package, PricingStatus, QuoteLine, Settings,
 } from "./types";
 
 /* ---------------- Settings defaults ----------------
@@ -39,8 +39,22 @@ export const holdDurationDays = (s: Settings): number =>
 /** Defaults to true: nothing goes to a client unless Rohan said so. */
 export const requireApprovalToSend = (s: Settings): boolean => s.requireApprovalToSend !== false;
 
+/** A stored number, or the default when it was never set. Zero is an
+    answer ("no cancellation fee"), not a missing value. */
+export function numberSetting(value: unknown, fallback: number): number {
+  return value === undefined || value === null || value === "" || !Number.isFinite(Number(value)) ? fallback : Number(value);
+}
+export const DEFAULT_OVERTIME_RATE = 120;
+export const DEFAULT_CANCEL_DAYS = 7;
+export const DEFAULT_CANCEL_PERCENT = 25;
+export const DEFAULT_DUE_DAYS = 14;
+
 /* ---------------- Invoice maths ----------------
    Mirrors app.js exactly, but in cents. */
+
+/** Shown as "Included", never as $0. A line at $0 is a comped part of the
+    package: that is how Rohan writes them. */
+export const isIncludedItem = (item: InvoiceItem): boolean => !!item.comp || toCents(item.price) === 0;
 
 export function itemAmountCents(item: InvoiceItem): number {
   if (item.comp) return 0;
@@ -109,7 +123,7 @@ const TRANSITIONS: Record<GigStatus, GigStatus[]> = {
   cancelled: ["inquiry"],
 };
 
-export interface TransitionCheck { ok: boolean; reason?: string; needsAdmin?: boolean }
+export interface TransitionCheck { ok: boolean; reason?: string; needsAdmin?: boolean; needsApproval?: boolean }
 
 export function checkTransition(from: GigStatus, to: GigStatus): TransitionCheck {
   if (from === to) return { ok: true };
@@ -121,6 +135,8 @@ export function checkTransition(from: GigStatus, to: GigStatus): TransitionCheck
   if (from === "completed") {
     return { ok: false, reason: "a completed gig cannot change status", needsAdmin: true };
   }
+  // So does walking away from a confirmed booking.
+  if (from === "booked" && to === "cancelled") return { ok: true, needsApproval: true };
   if (!TRANSITIONS[from].includes(to)) {
     return { ok: false, reason: `a gig cannot go straight from ${from} to ${to}` };
   }
@@ -131,17 +147,30 @@ export function checkTransition(from: GigStatus, to: GigStatus): TransitionCheck
    Anything that touches price, or that commits Rohan, has to be able to
    explain itself. These return reasons, never a bare boolean. */
 
-export function rateCardPrice(pkg: Package): number | null {
-  if (pkg.pricingStatus === "tbd") return null;
-  if (pkg.price === "" || pkg.price == null) return null;
-  return Number(pkg.price);
+/** How a package is priced. Older records have no status: a blank price
+    is undecided, and $0 is an included extra. */
+export function packageStatus(pkg: Package): PricingStatus {
+  const blank = pkg.price === "" || pkg.price == null;
+  if (pkg.pricingStatus === "included" || pkg.isIncluded) return "included";
+  if (pkg.pricingStatus === "tbd" || blank) return "tbd";
+  return toCents(pkg.price) === 0 && pkg.pricingStatus === undefined ? "included" : "set";
 }
+
+export const rateCardPrice = (pkg: Package): number | null =>
+  (packageStatus(pkg) === "set" ? Number(pkg.price) : null);
+
+const usd = (cents: number) => `$${toDollars(cents).toFixed(2)}`;
+const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const offered = (p: Package) => p.active !== false && !p.deletedAt;
 
 export interface QuoteInput { packageId?: string; name?: string; qty?: number; unitPrice?: number | null; isIncluded?: boolean }
 
 export interface QuoteResult {
   lines: QuoteLine[];
   subtotalCents: number;
+  discountCents: number;
+  taxCents: number;
+  totalCents: number;
   depositCents: number;
   balanceCents: number;
   needsApproval: boolean;
@@ -158,71 +187,126 @@ export function buildQuote(
 ): QuoteResult {
   const reasons: string[] = [];
   const lines: QuoteLine[] = [];
+  const quoted = new Set(inputs.map(i => i.packageId).filter(Boolean));
+  const statusOf = (i: QuoteInput) => {
+    const p = packages.find(x => x.id === i.packageId);
+    return p && packageStatus(p);
+  };
+  const anythingPaid = inputs.some(i => statusOf(i) === "set" || (i.unitPrice ?? 0) > 0);
 
   for (const input of inputs) {
     const pkg = input.packageId ? packages.find(p => p.id === input.packageId) : undefined;
-    if (input.packageId && !pkg) {
-      reasons.push(`package ${input.packageId} is not on the rate card`);
-    }
+    const status = pkg && packageStatus(pkg);
+    const card = pkg ? rateCardPrice(pkg) : null;
     const qty = Number(input.qty) || 1;
     const name = input.name ?? pkg?.name ?? "Item";
-    const included = input.isIncluded ?? pkg?.isIncluded ?? false;
-    const card = pkg ? rateCardPrice(pkg) : null;
 
-    let unitPrice: number | null;
-    let pricingStatus: QuoteLine["pricingStatus"];
+    if (input.packageId && !pkg) reasons.push(`package ${input.packageId} is not on the rate card`);
+    if (!input.packageId) reasons.push(`${name} is not on the rate card`);
+    if (pkg && !offered(pkg)) reasons.push(`${name} is no longer offered`);
 
-    if (included) {
-      unitPrice = 0;
+    let unitPrice: number | null = null;
+    let pricingStatus: PricingStatus = "tbd";
+
+    if (status === "included" && input.unitPrice == null) {
+      // Free only as part of the package it belongs to.
+      const inContext = pkg!.includedInPackageId ? quoted.has(pkg!.includedInPackageId) : anythingPaid;
+      if (inContext) pricingStatus = "included";
+      else if (pkg!.standalonePrice != null) {
+        unitPrice = Number(pkg!.standalonePrice);
+        pricingStatus = "set";
+      } else {
+        reasons.push(`${name} is only free as part of its package — on its own it needs a price from you`);
+      }
+    } else if (input.isIncluded || input.unitPrice === 0) {
       pricingStatus = "included";
+      reasons.push(card != null
+        ? `${name} was made free but the rate card says $${card}`
+        : `${name} was made free without being an included item`);
     } else if (input.unitPrice != null) {
       unitPrice = Number(input.unitPrice);
       pricingStatus = "set";
-      if (pkg && card != null && toCents(card) !== toCents(unitPrice)) {
+      if (status === "tbd") reasons.push(`${name} has no agreed price yet (pricing TBD)`);
+      else if (card != null && toCents(card) !== toCents(unitPrice)) {
         reasons.push(`${name} is $${unitPrice} but the rate card says $${card}`);
-      }
-      if (pkg && card == null && pkg.pricingStatus === "tbd") {
-        reasons.push(`${name} has no agreed price yet (pricing TBD)`);
+      } else if (status === "included" && toCents(pkg!.standalonePrice) !== toCents(unitPrice)) {
+        reasons.push(`${name} is normally included, not sold for $${unitPrice}`);
       }
     } else if (card != null) {
       unitPrice = card;
       pricingStatus = "set";
     } else {
       // No price anywhere. Never quote this as $0 — flag it.
-      unitPrice = null;
-      pricingStatus = "tbd";
       reasons.push(`${name} has no price yet — it needs your number before this can go out`);
     }
 
-    const amountCents = included || unitPrice == null ? 0 : Math.round(toCents(unitPrice) * qty);
+    const isIncluded = pricingStatus === "included";
     lines.push({
-      packageId: pkg?.id,
-      name,
-      qty,
-      unitPrice,
-      isIncluded: included,
+      packageId: pkg?.id, name, qty,
+      unitPrice: isIncluded ? 0 : unitPrice,
+      isIncluded,
       includedInPackageId: pkg?.includedInPackageId,
-      amount: toDollars(amountCents),
+      amount: toDollars(isIncluded || unitPrice == null ? 0 : Math.round(toCents(unitPrice) * qty)),
       pricingStatus,
     });
   }
 
-  const discount = Math.max(0, opts.discountCents ?? 0);
-  if (discount > 0) reasons.push(`a discount of $${toDollars(discount).toFixed(2)} was applied`);
+  const subtotalCents = addCents(...lines.map(l => toCents(l.amount)));
+  const discountCents = Math.max(0, opts.discountCents ?? 0);
+  if (discountCents > 0) reasons.push(`a discount of ${usd(discountCents)} was applied`);
   if (opts.nonstandardTerms) reasons.push("nonstandard terms were requested");
 
-  const subtotalCents = addCents(...lines.map(l => toCents(l.amount))) - discount;
-  const rule = depositRule(settings);
-  const dep = depositCents(subtotalCents, rule);
+  // The same order as an invoice: tax on the subtotal, then the discount.
+  const taxCents = percentOfCents(subtotalCents, Number(settings.taxRate) || 0);
+  const totalCents = subtotalCents + taxCents - discountCents;
+  const dep = depositCents(totalCents, depositRule(settings));
 
   return {
-    lines,
-    subtotalCents,
+    lines, subtotalCents, discountCents, taxCents, totalCents,
     depositCents: dep,
-    balanceCents: subtotalCents - dep,
+    balanceCents: totalCents - dep,
     needsApproval: reasons.length > 0,
     reasons,
   };
+}
+
+/** Why a gig's fee, typed in rather than quoted, is not simply the rate card. */
+export function feeReasons(gig: Gig, packages: Package[]): string[] {
+  if (gig.fee === "" || gig.fee == null) return [];
+  const fee = toCents(gig.fee);
+  if (gig.quoteAmount != null && toCents(gig.quoteAmount) === fee) return [];     // the quote answers for itself
+  if (gig.approvedFee != null && toCents(gig.approvedFee) === fee) return [];
+  if (packages.some(p => offered(p) && rateCardPrice(p) != null && toCents(rateCardPrice(p)) === fee)) return [];
+  return [`the fee of ${usd(fee)} does not match a rate-card price or this gig's quote`];
+}
+
+/** Sets a gig's approval flag from everything that could raise it. */
+export function refreshGigApproval(gig: Gig, packages: Package[]): void {
+  gig.needsApprovalReasons = [...(gig.quoteReasons ?? []), ...feeReasons(gig, packages)];
+  gig.needsApproval = gig.needsApprovalReasons.length > 0;
+}
+
+/** Why an invoice is not an exact match for the rate card. */
+export function invoiceReasons(inv: Invoice, packages: Package[]): string[] {
+  if (inv.kind === "uploaded") return ["it is an uploaded PDF, so its prices cannot be checked against the rate card"];
+  const reasons: string[] = [];
+  const items = (inv.groups ?? []).flatMap(g => g.items ?? []);
+  const anythingPaid = items.some(it => itemAmountCents(it) > 0);
+  for (const item of items) {
+    const pkg = packages.find(p => p.id === item.packageId) ?? packages.find(p => sameName(p.name, item.name ?? ""));
+    const status = pkg && packageStatus(pkg);
+    if (!pkg || !offered(pkg)) reasons.push(`${item.name} is not on the rate card`);
+    else if (status === "tbd") reasons.push(`${item.name} has no agreed price yet (pricing TBD)`);
+    else if (isIncludedItem(item)) {
+      if (status !== "included") reasons.push(`${item.name} was made free but the rate card says $${rateCardPrice(pkg)}`);
+      else if (!anythingPaid) reasons.push(`${item.name} is only free as part of a package`);
+    } else if (toCents(item.price) !== toCents(rateCardPrice(pkg) ?? pkg.standalonePrice ?? -1)) {
+      reasons.push(`${item.name} is ${usd(toCents(item.price))}, not its rate-card price`);
+    }
+  }
+  const discount = invoiceDiscountCents(inv);
+  if (discount > 0) reasons.push(`a discount of ${usd(discount)} was applied`);
+  return reasons;
 }
 
 /* ---------------- Availability ---------------- */
@@ -252,6 +336,48 @@ export function gigDays(gig: Gig): LocalDate[] {
   return days;
 }
 
+const DAY = 1440;
+/** Used when a start is known and an end is not. Six hours covers a
+    reception with teardown; guessing short is what double-books. */
+export const ASSUMED_LENGTH = 6 * 60;
+
+interface Busy { from: number; to: number; ready: number; wholeDay: boolean }
+
+/** End of a set, in minutes after `start`'s midnight: an end that is not
+    later than the start is the small hours of the next morning. */
+const endAfter = (start: number, end: number | null) =>
+  (end == null ? start + ASSUMED_LENGTH : end > start ? end : end + DAY);
+
+/** When a gig keeps Rohan busy, in minutes from midnight on `date`. */
+function busyTimes(gig: Gig, date: LocalDate): Busy[] {
+  const offset = (d: LocalDate) => daysBetweenLocal(date, d) * DAY;
+  const block = (d: LocalDate, start?: string, end?: string): Busy => {
+    const s = start ? minutesOfDay(start) : null;
+    if (s == null) return { from: offset(d), to: offset(d) + DAY, ready: offset(d), wholeDay: true };
+    return { from: offset(d) + s, to: offset(d) + endAfter(s, end ? minutesOfDay(end) : null), ready: offset(d) + s, wholeDay: false };
+  };
+
+  const days = gigDays(gig);
+  const overnight = days.length === 2 && !!gig.startTime && !!gig.endTime && gig.endTime <= gig.startTime;
+  const out = gig.schedule?.length
+    ? days.flatMap(d => {
+      const rows = gig.schedule!.filter(r => r.date === d);
+      return rows.length ? rows.map(r => block(d, r.startTime, r.endTime)) : [block(d)];
+    })
+    : days.length === 1 || overnight ? [block(gig.date, gig.startTime, gig.endTime)]
+      : days.map(d => block(d));
+
+  // Load-in and setup are part of the job: he is there from then on.
+  for (const at of [gig.loadInAt, gig.setupAt]) {
+    const local = at ? localParts(at) : null;
+    if (!local) continue;
+    const ready = offset(local.date) + local.minutes;
+    const next = out.filter(b => !b.wholeDay && b.from >= ready).sort((a, b) => a.from - b.from)[0];
+    if (next && next.from - ready <= DAY) next.ready = Math.min(next.ready, ready);
+  }
+  return out;
+}
+
 export function findConflicts(
   gigs: Gig[],
   date: LocalDate,
@@ -259,32 +385,33 @@ export function findConflicts(
   end?: string,
   bufferMinutes = 0,
 ): Conflict[] {
-  const wantStart = start ? minutesOfDay(start) : null;
-  const wantEnd = end ? minutesOfDay(end) : null;
+  const s = start ? minutesOfDay(start) : null;
+  const wantFrom = s ?? 0;
+  const wantTo = s == null ? DAY : endAfter(s, end ? minutesOfDay(end) : null);
 
   const out: Conflict[] = [];
   for (const gig of gigs) {
-    if (gig.deletedAt) continue;
-    if (!BLOCKING.includes(gig.status)) continue;
-    if (!gigDays(gig).includes(date)) continue;
+    if (gig.deletedAt || !BLOCKING.includes(gig.status)) continue;
+    const today = gigDays(gig).includes(date);
+    let reason: Conflict["reason"] | null = null;
 
-    const gStart = gig.startTime ? minutesOfDay(gig.startTime) : null;
-    const gEnd = gig.endTime ? minutesOfDay(gig.endTime) : null;
-
-    // No times on either side: the day itself is the conflict.
-    if (wantStart == null || gStart == null) {
-      out.push({ source: "gig", gigId: gig.id, title: gig.title, status: gig.status, date, startTime: gig.startTime, endTime: gig.endTime, reason: "same_day" });
-      continue;
+    if (s == null) {
+      // Only a day was asked about, so any gig on that day is the answer.
+      if (today) reason = "same_day";
+    } else {
+      for (const b of busyTimes(gig, date)) {
+        if (b.wholeDay) {
+          if (wantFrom < b.to && b.from < wantTo) reason ??= "same_day";
+        } else if (wantFrom < b.to && b.from < wantTo) reason = "overlapping_times";
+        else if (wantFrom - bufferMinutes < b.to + bufferMinutes
+          && Math.min(b.ready, b.from - bufferMinutes) < wantTo + bufferMinutes) reason ??= "within_buffer";
+      }
     }
-
-    const a0 = wantStart - bufferMinutes;
-    const a1 = (wantEnd ?? wantStart) + bufferMinutes;
-    const b0 = gStart - bufferMinutes;
-    const b1 = (gEnd ?? gStart) + bufferMinutes;
-
-    if (a0 < b1 && b0 < a1) {
-      const touching = wantStart < (gEnd ?? gStart) && gStart < (wantEnd ?? wantStart);
-      out.push({ source: "gig", gigId: gig.id, title: gig.title, status: gig.status, date, startTime: gig.startTime, endTime: gig.endTime, reason: touching ? "overlapping_times" : "within_buffer" });
+    if (reason) {
+      out.push({
+        source: "gig", gigId: gig.id, title: gig.title, status: gig.status, date: gig.date,
+        startTime: gig.startTime, endTime: gig.endTime, reason,
+      });
     }
   }
   return out;
@@ -329,6 +456,20 @@ export function computeNeedsAttention(account: Account, today: LocalDate, now: D
         dueAt: inv.dueDate, ageDays: days,
         suggestedAction: "Send a payment reminder.",
       });
+    } else if (status === "sent" || status === "partial") {
+      const days = inv.dueDate ? daysBetweenLocal(today, inv.dueDate) : Infinity;
+      if (days <= 14 && invoiceBalanceCents(inv) > 0) {
+        items.push({
+          kind: "balance_due_soon",
+          severity: days <= 3 ? "high" : "medium",
+          resource: { type: "invoice", id: inv.id },
+          clientId: inv.clientId, clientName: clientName(inv.clientId), gigId: inv.eventId,
+          title: `${inv.number} is due in ${days} day${days === 1 ? "" : "s"}`,
+          detail: `$${toDollars(invoiceBalanceCents(inv)).toFixed(2)} due ${inv.dueDate}.`,
+          dueAt: inv.dueDate,
+          suggestedAction: "Send the balance reminder.",
+        });
+      }
     }
   }
 
@@ -352,7 +493,7 @@ export function computeNeedsAttention(account: Account, today: LocalDate, now: D
   const stale = staleInquiryDays(settings);
   for (const gig of live(account.events)) {
     if (gig.status === "inquiry") {
-      const last = gig.lastContactAt ?? gig.inquiryReceivedAt;
+      const last = gig.lastContactAt ?? gig.inquiryReceivedAt ?? gig.updatedAt;
       const days = ageInDays(last, now);
       if (days != null && days >= stale) {
         items.push({
@@ -384,7 +525,8 @@ export function computeNeedsAttention(account: Account, today: LocalDate, now: D
       }
     }
 
-    if (gig.status !== "cancelled" && gig.status !== "completed") {
+    const over = (gig.endDate && gig.endDate > gig.date ? gig.endDate : gig.date) < today;
+    if (gig.status !== "cancelled" && gig.status !== "completed" && !over && gig.type !== "Client Call") {
       const client = live(account.clients).find(c => c.id === gig.clientId);
       const missing: string[] = [];
       if (!client?.email) missing.push("email");
@@ -396,7 +538,7 @@ export function computeNeedsAttention(account: Account, today: LocalDate, now: D
           severity: missing.includes("email") ? "high" : "low",
           resource: { type: "gig", id: gig.id },
           clientId: gig.clientId, clientName: clientName(gig.clientId), gigId: gig.id,
-          title: `"${gig.title}" is missing ${missing.join(" and ")}`,
+          title: `"${gig.title}" is missing ${missing.join(", ")}`,
           detail: "A contract and invoice cannot go out without these.",
           suggestedAction: missing.includes("email")
             ? "Ask for an email first, then a phone number."
@@ -405,7 +547,7 @@ export function computeNeedsAttention(account: Account, today: LocalDate, now: D
       }
     }
 
-    if (gig.status === "booked" && gig.balanceDueAt) {
+    if (gig.status === "booked" && gig.balanceDueAt && !gig.balancePaidAt) {
       const days = Math.round((Date.parse(gig.balanceDueAt) - now.getTime()) / 86400000);
       if (days <= 14 && days >= 0) {
         items.push({
@@ -419,6 +561,18 @@ export function computeNeedsAttention(account: Account, today: LocalDate, now: D
           suggestedAction: "Send the balance reminder.",
         });
       }
+    }
+
+    if (gig.needsApproval && !over) {
+      items.push({
+        kind: "needs_approval",
+        severity: "medium",
+        resource: { type: "gig", id: gig.id },
+        clientId: gig.clientId, clientName: clientName(gig.clientId), gigId: gig.id,
+        title: `"${gig.title}" needs your approval`,
+        detail: (gig.needsApprovalReasons ?? []).join("; "),
+        suggestedAction: "Say yes to the price, or change it.",
+      });
     }
   }
 
@@ -547,16 +701,22 @@ export function computeDashboard(account: Account, today: LocalDate, now: Date):
 
 /* ---------------- Numbering ---------------- */
 
-export function nextNumber(prefix: string | undefined, counter: number | undefined, fallbackPrefix: string) {
-  const n = Number.isFinite(Number(counter)) && Number(counter) > 0 ? Number(counter) : 1;
-  return { number: `${prefix ?? fallbackPrefix}${String(n).padStart(3, "0")}`, next: n + 1 };
+/** The next number from the account's own counter. A number already on a
+    document is stepped over, never issued twice. */
+export function nextNumber(prefix: string | undefined, counter: number | undefined, fallbackPrefix: string, taken: Iterable<string> = []) {
+  const used = new Set(taken);
+  let n = Number.isFinite(Number(counter)) && Number(counter) > 0 ? Number(counter) : 1;
+  const at = (k: number) => `${prefix ?? fallbackPrefix}${String(k).padStart(3, "0")}`;
+  while (used.has(at(n))) n++;
+  return { number: at(n), next: n + 1 };
 }
 
-/** The first follow-up after an inquiry lands. */
-export function firstFollowUp(settings: Settings, from: Date): Instant {
-  const days = followUpDays(settings)[0] ?? 3;
-  return new Date(from.getTime() + days * 86400000).toISOString();
+/** The nth follow-up from the cadence setting (3, 7 and 14 days by default). */
+export function followUpAt(settings: Settings, from: Date, step = 0): Instant {
+  const days = followUpDays(settings);
+  return new Date(from.getTime() + days[Math.min(step, days.length - 1)] * 86400000).toISOString();
 }
+export const firstFollowUp = (settings: Settings, from: Date): Instant => followUpAt(settings, from, 0);
 
 export function holdExpiry(settings: Settings, from: Date): Instant {
   return new Date(from.getTime() + holdDurationDays(settings) * 86400000).toISOString();

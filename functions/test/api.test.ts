@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildStore, call, KEYS, NOW, TODAY, UID, OTHER_UID } from "./fixtures";
+import { buildStore, call, KEYS, NOW, UID } from "./fixtures";
 import { resetRateLimits } from "../src/http/router";
 import { resetTouchCache } from "../src/http/auth";
 
@@ -26,13 +26,9 @@ test("health is public and says what it is", async () => {
 
 test("a request with no key is refused", async () => {
   const store = fresh();
-  const res = await call(store, "GET", "/clients", { headers: { authorization: undefined } as never, key: undefined });
-  const body = res.body as { error: { code: string } };
-  // The helper sets a key by default, so clear it explicitly.
   const noKey = await call(store, "GET", "/clients", { key: "" });
   assert.equal(noKey.status, 401);
-  assert.equal((noKey.body as typeof body).error.code, "unauthenticated");
-  assert.ok(res.status === 200 || res.status === 401);
+  assert.equal((noKey.body as { error: { code: string } }).error.code, "unauthenticated");
 });
 
 test("an unknown key is refused", async () => {
@@ -335,7 +331,7 @@ test("a send marks intent but never claims to have delivered", async () => {
     key: KEYS.send, body: { approved_by: "rohan" },
   });
   const body = res.body as { delivery: string; send_requested_at: string };
-  assert.match(body.delivery, /Delivery happens in the app/);
+  assert.match(body.delivery, /No email was sent/);
   assert.ok(body.send_requested_at);
 });
 
@@ -392,10 +388,10 @@ test("an included line reads as Included, not as $0", async () => {
   const res = await call(store, "POST", "/gigs/gig-reception/quote", {
     body: { lines: [{ package_id: "pk-reception" }, { package_id: "pk-cocktail" }] },
   });
-  const quote = (res.body as { quote: { subtotal: number; lines: { name: string; is_included: boolean; display_amount?: string }[] } }).quote;
+  const quote = (res.body as { quote: { subtotal: number; lines: { name: string; is_included: boolean; display_price?: string }[] } }).quote;
   const cocktail = quote.lines.find(l => l.name === "Cocktail hour coverage")!;
   assert.equal(cocktail.is_included, true);
-  assert.equal(cocktail.display_amount, "Included");
+  assert.equal(cocktail.display_price, "Included");
   assert.equal(quote.subtotal, 2500);
 });
 
@@ -711,13 +707,14 @@ test("end to end: a referral becomes a booking, with every gate enforced", async
   assert.equal(bundle.status, 201);
   const prepared = bundle.body as {
     deposit_due: number; ready_to_send: boolean; checklist: string[];
-    contract: { id: string; status: string }; invoice: { id: string; status: string; total: number };
+    contract: { id: string; status: string }; invoice: { id: string; status: string; total: number; deposit_due: number };
   };
   assert.equal(prepared.deposit_due, 875);
   assert.equal(prepared.ready_to_send, false);
   assert.equal(prepared.contract.status, "draft");
   assert.equal(prepared.invoice.status, "draft");
-  assert.equal(prepared.invoice.total, 875, "the deposit invoice is for the deposit");
+  assert.equal(prepared.invoice.total, 3500, "the invoice is for the whole job");
+  assert.equal(prepared.invoice.deposit_due, 875, "and says what is due now");
   assert.ok(prepared.checklist.some(c => /approve/i.test(c)));
 
   /* 6. Muse cannot send it: no send scope. */
@@ -736,7 +733,7 @@ test("end to end: a referral becomes a booking, with every gate enforced", async
   });
   assert.equal(sent.status, 200);
   const sentBody = sent.body as { contract: { link: string }; invoice: { approved: boolean } };
-  assert.match(sentBody.contract.link, /^contract\.html\?c=[0-9a-f]{32}$/);
+  assert.match(sentBody.contract.link, /^https:\/\/.+\/contract\.html\?c=[0-9a-f]{32}$/);
   assert.equal(sentBody.invoice.approved, true);
 
   /* 9. The deposit lands. */
@@ -744,7 +741,11 @@ test("end to end: a referral becomes a booking, with every gate enforced", async
     body: { amount: 875, method: "zelle", note: "Deposit" },
   });
   assert.equal(paid.status, 201);
-  assert.equal((paid.body as { invoice: { status: string; balance: number } }).invoice.status, "paid");
+  assert.equal((paid.body as { invoice: { status: string } }).invoice.status, "partial");
+  assert.equal((paid.body as { invoice: { balance: number } }).invoice.balance, 2625);
+  const afterDeposit = (await store.readAccount(UID))!.events.find(g => g.id === flow.gig.id)!;
+  assert.ok(afterDeposit.depositPaidAt, "the deposit is in");
+  assert.equal(afterDeposit.balancePaidAt, undefined, "a paid deposit is not a paid gig");
 
   /* 10. Booking still needs Rohan, even now. */
   const autoBook = await call(store, "PATCH", `/gigs/${flow.gig.id}`, { body: { status: "booked" } });
