@@ -26,7 +26,7 @@ export interface BackfillOptions { seedRateCard?: boolean }
 export const STANDARD_RATE_CARD: Omit<Package, "id">[] = [
   { name: "Reception DJ package", price: 2500, pricingStatus: "set", active: true, sortOrder: 1, eventTypes: ["Reception", "Wedding"] },
   { name: "DJ & MC", price: 500, pricingStatus: "set", active: true, sortOrder: 2 },
-  { name: "Baraat", price: 500, pricingStatus: "set", active: true, sortOrder: 3, eventTypes: ["Baraat", "Wedding"] },
+  { name: "Baraat", price: 750, pricingStatus: "set", active: true, sortOrder: 3, eventTypes: ["Baraat", "Wedding"] },
   { name: "Haldi, basic sound package", price: 950, pricingStatus: "set", active: true, sortOrder: 4, eventTypes: ["Haldi"] },
   { name: "Overtime (per hour)", price: 120, pricingStatus: "set", active: true, sortOrder: 5 },
   { name: "Cold sparklers", price: null, pricingStatus: "tbd", active: true, sortOrder: 6 },
