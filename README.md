@@ -195,7 +195,7 @@ GET  /api/v1/follow-ups/due           with enough context to write the reply
 POST /api/v1/inquiries                a forwarded text becomes a client + gig
 GET  /api/v1/availability?date=…      is this date free, with setup buffers
 POST /api/v1/gigs/{id}/quote          build a quote from the rate card
-POST /api/v1/gigs/{id}/booking-bundle contract + deposit invoice, as drafts
+POST /api/v1/gigs/{id}/booking-bundle contract + invoice, as drafts
 POST /api/v1/invoices/{id}/payments   record a Venmo, Zelle or cheque payment
 GET  /api/v1/dashboard/summary        the headline numbers
 ```
@@ -210,14 +210,10 @@ GET  /api/v1/dashboard/summary        the headline numbers
 
 ### Deploying it
 
-Nothing is deployed yet. The four steps, in [docs/DEPLOY.md](docs/DEPLOY.md)
-in full:
-
-1. **Publish `firestore.rules` first** — this fixes a live bug where creating
-   or listing an API key in the app was denied.
-2. Upgrade the project to the Blaze plan.
-3. `cd functions && npm install && npm test && firebase deploy --only functions:api`
-4. `npm run api-key:create -- --name muse --scopes read,write`
+Nothing is deployed yet. [docs/DEPLOY.md](docs/DEPLOY.md) has the steps in
+order. Two matter most: release this version of the web app **before** an
+agent starts writing, because the older one can overwrite what the API saves,
+and publish `firestore.rules`, which fixes API keys being refused in the app.
 
 ### What it will not do
 

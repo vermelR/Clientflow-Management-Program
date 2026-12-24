@@ -18,7 +18,7 @@ service functions as the HTTP API — the scope checks and approval gates live
 | `check_availability` | Is this date and time free, allowing for setup and load-out. |
 | `list_packages` | The rate card, with `included` and `tbd` items marked. |
 | `quote_gig` | Build and save a quote. Flags anything off the rate card. Does not send. |
-| `prepare_booking_bundle` | Contract + deposit invoice as drafts, with a checklist. |
+| `prepare_booking_bundle` | Contract and itemised invoice as drafts, with a checklist. |
 | `list_needs_attention` | What actually needs Rohan, worst first. |
 | `list_follow_ups_due` | Follow-ups that have come due, with full context. |
 | `log_communication` / `list_communications` | Message history. |
@@ -30,15 +30,15 @@ service functions as the HTTP API — the scope checks and approval gates live
 **off by default**. Nothing reaches a client, and no date is committed,
 without Rohan.
 
-To turn them on — only when you want that — set `DJCF_ENABLE_SEND_TOOLS=true`
+To turn them on, set `DJCF_ENABLE_SEND_TOOLS=true` in `functions/.env`, deploy,
 *and* give the key the `send` scope. Even then, each call still needs
 `approved_by: "rohan"`, so enabling them makes the tools visible, not
-automatic.
+automatic. They publish the client's link and mark it sent; none of them emails.
 
 ## Authentication
 
-The same API keys as HTTP, read from `DJCF_API_KEY`. The key is never passed
-on the command line, where it would land in shell history and `ps` output.
+The same API keys as HTTP, sent as `Authorization: Bearer …`. No Firebase
+credentials ever leave the server.
 
 OAuth was considered and not used: this is a single-owner server reached by
 one agent, so a scoped key the owner can revoke in one command is simpler and
@@ -54,48 +54,51 @@ cd functions
 npm run api-key:create -- --name muse --scopes read,write
 ```
 
-Then, in your MCP client's config — **with the real key in your environment,
-never written into this file**:
+If the client can call a remote MCP server, give it the address. Take the key
+from the client's own secret store, **never written into the file**:
+
+```json
+{
+  "mcpServers": {
+    "djclientflow": {
+      "type": "http",
+      "url": "https://YOUR-API-ADDRESS/api/v1/mcp",
+      "headers": { "Authorization": "Bearer ${DJCF_API_KEY}" }
+    }
+  }
+}
+```
+
+If it can only start a command, use the bridge. Run `npm run build` in
+`functions/` first. It passes messages to the same address and holds nothing
+but the key:
 
 ```json
 {
   "mcpServers": {
     "djclientflow": {
       "command": "node",
-      "args": ["/absolute/path/to/Clientflow-Management-Program/functions/lib/src/mcp/stdio.js"],
+      "args": ["/path/to/Clientflow-Management-Program/functions/lib/mcp/stdio.js"],
       "env": {
-        "DJCF_API_KEY": "${DJCF_API_KEY}",
-        "DJCF_PROJECT_ID": "your-firebase-project-id",
-        "GOOGLE_APPLICATION_CREDENTIALS": "/absolute/path/to/service-account.json"
+        "DJCF_API_URL": "https://YOUR-API-ADDRESS/api/v1",
+        "DJCF_API_KEY": "${DJCF_API_KEY}"
       }
     }
   }
 }
 ```
 
-Run `npm run build` in `functions/` first — `lib/` is compiled output and is
-not committed.
-
-The server talks to Firestore with the Admin SDK, so it needs application
-default credentials: either a service-account key file (never commit one;
-`functions/.gitignore` already covers `*serviceAccount*.json`) or
-`gcloud auth application-default login`.
+Whether `${…}` is filled in depends on the client; check its documentation.
 
 ## Checking it works
 
 ```bash
-cd functions && npm run build
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  | DJCF_API_KEY=$DJCF_API_KEY DJCF_PROJECT_ID=your-project \
-    node lib/src/mcp/stdio.js
+curl -s "$API/api/v1/mcp" -H "Authorization: Bearer $KEY" --json '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-You should see the protocol handshake and 16 tools. The automated smoke test
-(`test/mcp.test.ts`, run by `npm test`) lists the tools and calls every
-read-only one against seed data, and asserts that the send tools are absent
-and that the gates still refuse.
+You should see 17 tools and none that send. `npm test` lists the tools and
+calls the read-only ones against seed data, and `npm run test:emulator` does it
+over HTTP.
 
 ## How a refusal reads
 
@@ -127,6 +130,6 @@ transport error, so Muse can read the reason and act on it:
 3. When they reply: `update_client_contact` with the email.
 4. `quote_gig` with the reception and DJ & MC packages — $3,000, $750
    deposit, `needs_approval: false` because it is all rate card.
-5. `prepare_booking_bundle` — contract and deposit invoice as drafts, plus a
+5. `prepare_booking_bundle` — contract and invoice as drafts, plus a
    checklist of what still needs Rohan.
-6. Muse stops there and tells Rohan. Sending is his call.
+6. Muse stops there and tells Rohan. Sending is Rohan's call.

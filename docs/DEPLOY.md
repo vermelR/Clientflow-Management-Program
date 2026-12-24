@@ -1,236 +1,201 @@
 # Deploying, and handing Muse a key
 
-Nothing in this guide has been run against your live project. Every command
-below is for you to run, in this order, when you are ready.
+Nothing here has been run against the live project. Work through it in order.
+Commands start from the repository's top folder unless they say otherwise.
+
+You need Node 22 and the Firebase CLI (`npm install -g firebase-tools`), signed
+in with `firebase login`. The emulator tests also need Java 25 or newer.
 
 ---
 
-## 0. Before anything
+## 1. Check the build
 
 ```bash
-cd functions
-npm install
-npm run typecheck
-npm test
+cd functions && npm install && npm run typecheck && npm run lint && npm test
 ```
 
-All three must pass. `npm test` runs 149 checks and needs no network, no
-Firebase and no credentials.
-
----
-
-## 1. Publish the Firestore rules — do this first
-
-**This is not optional, and it fixes a live bug.** The shipped `apiKeys` rule
-checks a field called `ownerUid`, but key documents have always stored `uid`.
-Against the current published rules, creating or listing an API key in the app
-is denied. The corrected rules are in `firestore.rules`.
+Optional, with everything local and no cloud involved:
 
 ```bash
-firebase deploy --only firestore:rules
-firebase deploy --only firestore:indexes
+cd functions && npm run test:emulator
 ```
 
-The rules also now cover the collections this pass added:
+## 2. Take a backup
 
-| Path | Who can reach it from a browser |
+In the app, use the backup export in Settings and keep the file.
+
+## 3. Upgrade the project to Blaze
+
+Firebase console → ⚙ → Usage and billing. Cloud Functions needs the
+pay-as-you-go plan. One agent on one account should sit inside the free
+allowance, but set a budget alert.
+
+## 4. Release the web app first
+
+The new app merges with changes made elsewhere. **The app as it is live today
+saves its whole copy over the top, so it can erase what the API wrote.** Merge
+this branch into the default branch, wait for the GitHub Pages deploy, then
+close and reopen the app on every phone and computer that uses it.
+
+## 5. Settings for the functions
+
+Create `functions/.env` (it is gitignored; names are in
+[`.env.example`](../.env.example)). Every value is optional.
+
+| Name | What it does |
 |---|---|
-| `djclientflow/{uid}/audit` | owner can read; nobody can write (the Admin SDK bypasses rules) |
-| `djclientflow/{uid}/communications` | owner can read and add; never edit or delete |
-| `djclientflow/{uid}/webhooks` | **nobody** — these hold signing secrets |
-| `djclientflow/{uid}/webhookDeliveries` | **nobody** |
-| `idempotencyKeys` | **nobody** — they hold stored responses |
+| `DJCF_SITE_URL` | Where client links point. Defaults to the GitHub Pages address. |
+| `DJCF_ENABLE_SEND_TOOLS` | `true` lets MCP offer the send and book tools. Leave off for Muse. |
+| `DJCF_PUBLIC_INQUIRY_UID` | Your uid, to accept the website form. Leave out to keep it closed. |
+| `DJCF_TURNSTILE_SECRET` | Cloudflare Turnstile secret, for the website form's bot check. |
 
-A key minted in the browser can now only ever carry `read` and `write`.
-`send` and `admin` come from the CLI, which only you run.
+## 6. Deploy
+
+```bash
+firebase deploy --only firestore:rules,firestore:indexes
+```
+
+```bash
+firebase deploy --only functions
+```
+
+The rules also fix a live bug: creating or listing an API key in the app is
+currently refused. The indexes command also sets the 24-hour expiry on stored
+idempotency answers. Indexes take a few minutes to build.
+
+The second command deploys five functions:
+
+| Function | What it does |
+|---|---|
+| `api` | The HTTP API and MCP endpoint. |
+| `onAccountChange` | Sends webhooks for changes made in the app. |
+| `onContractSigned` | Copies a client's signature into your account, even with the app closed. |
+| `dailySweep` | 9:00 AM New York: overdue invoices, lapsing holds, follow-ups due. |
+| `retryWebhooks` | Every 5 minutes: second and later tries at failed webhooks. |
+
+Take the address printed for `api` and check it:
+
+```bash
+curl -s "https://YOUR-API-ADDRESS/api/v1/health"
+```
+
+## 7. Fill in the new fields
+
+The command line tools need to reach your Firestore. Sign in once with
+`gcloud auth application-default login`, then set your project and uid (the
+uid is in the Firebase console under Authentication → Users):
+
+```bash
+export DJCF_PROJECT_ID=your-project-id DJCF_OWNER_UID=your-uid
+```
+
+A dry run lists every change and writes nothing:
+
+```bash
+cd functions && npm run backfill
+```
+
+Lines marked `CHECK` are $0 packages it would mark as Included. If one is
+really a missing price, fix it in the app first. It also lists any standard
+rate-card package you do not have. Then:
+
+```bash
+cd functions && npm run backfill -- --apply
+```
+
+Add `--seed-rate-card` (dry run first) to create the missing packages. It
+never replaces a value you already have, and a second run finds nothing to do.
+
+## 8. Create Muse's key
+
+```bash
+cd functions && npm run api-key:create -- --name muse --scopes read,write
+```
+
+It is shown once. Put it straight into Muse's secret store, never a file or a
+chat. Then see [MCP.md](MCP.md).
+
+```bash
+cd functions && npm run api-key:list
+```
+
+```bash
+cd functions && npm run api-key:rotate -- --name muse
+```
+
+```bash
+cd functions && npm run api-key:revoke -- --name muse
+```
+
+Rotating and revoking take effect on the next request. If you want an admin
+key for the steps below, make a separate one and never give it to an agent.
+
+## 9. Switch on the daily check, if you want it
+
+`dailySweep` does nothing until you allow it:
+
+```bash
+curl -s -X PATCH "$API/api/v1/settings" -H "Authorization: Bearer $ADMIN_KEY" --json '{"scheduled_jobs_enabled":true}'
+```
+
+It only produces webhook events; it never messages a client.
+
+## 10. The website form, if you want it
+
+Three things must all be true: `DJCF_PUBLIC_INQUIRY_UID` is set,
+`public_inquiries_enabled` is `true` in the API's settings, and the page is
+served from the same origin as `DJCF_SITE_URL`. Set
+`DJCF_TURNSTILE_SECRET` too before putting it on a public page.
 
 ---
 
-## 2. Upgrade to Blaze
-
-Cloud Functions needs the pay-as-you-go plan: Firebase Console → ⚙️ → Usage
-and billing → Modify plan. The free allowance covers roughly two million
-calls a month, so one agent on one account should cost nothing, but a card
-has to be on file.
-
----
-
-## 3. Deploy the function
+## Try it: five minutes
 
 ```bash
-cd functions
-npm run build
-firebase deploy --only functions:api
+export API=https://YOUR-API-ADDRESS
 ```
 
-Deploy writes the address it answers on — something like
-`https://api-abc123-uc.a.run.app`. Check it:
+1. `/me` names your business and shows only `read` and `write`.
 
-```bash
-curl -s https://YOUR-ADDRESS/health
-# {"status":"ok","version":"1.0.0","time":"…","base_path":"/api/v1"}
-```
+   ```bash
+   curl -s "$API/api/v1/me" -H "Authorization: Bearer $KEY"
+   ```
 
-Paste that address into the app under **Settings → API access** so the
-examples shown there are correct.
+2. Log a test enquiry. It appears in the open app within seconds.
 
-### The scheduled jobs
+   ```bash
+   curl -s "$API/api/v1/inquiries" -H "Authorization: Bearer $KEY" -H "Idempotency-Key: my-test-1" --json '{"client":{"name":"Test Enquiry"},"lead_source":"other","gig":{"type":"Test","date":"2028-01-01"}}'
+   ```
 
-`dailySweep` and `retryWebhooks` deploy with the function but **do nothing
-until you turn them on**, because each only runs for accounts whose settings
-contain `scheduledJobsEnabled: true`. Deploying them changes no behaviour.
+3. Run it again. The same answer comes back and there is still one client.
+4. Try to book it, using the gig id from step 2. This must be refused with
+   `approval_required`.
 
-To enable, with an admin key:
+   ```bash
+   curl -s -X PATCH "$API/api/v1/gigs/THE_GIG_ID" -H "Authorization: Bearer $KEY" --json '{"status":"booked"}'
+   ```
 
-```bash
-curl -s -X PATCH "$API/api/v1/settings" \
-  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
-  -d '{"scheduled_jobs_enabled":true}'
-```
-
-> Not yet wired: `scheduled_jobs_enabled` is not in the settings schema, so
-> that call is currently a no-op. Set the field directly in the Firestore
-> console (`djclientflow/{your-uid}` → `settings.scheduledJobsEnabled` →
-> `true`) until it is added. Listed here so the gap is visible rather than
-> silent.
-
-`dailySweep` runs at 08:00 New York time and emits `invoice.overdue`,
-`hold.expiring` and `follow_up.due`. It writes nothing and its event ids are
-derived from the date, so running it twice in a day is harmless.
-
----
-
-## 4. Create your keys
-
-```bash
-cd functions
-export DJCF_OWNER_UID=your-firebase-uid     # Settings → Cloud sync in the app
-export DJCF_PROJECT_ID=your-project-id
-export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
-
-npm run api-key:create -- --name muse --scopes read,write
-```
-
-The key is printed **once**. Put it straight into your secret store or shell
-environment. Only its SHA-256 is saved, so it cannot be recovered.
-
-```bash
-npm run api-key:list                          # metadata only; never the keys
-npm run api-key:rotate -- --name muse         # new key, old one revoked now
-npm run api-key:revoke -- --name muse         # effective on the next request
-```
-
-Give Muse `read,write` and nothing else. Add `send` only when you want an
-agent able to put things in front of clients — and even then every send still
-needs `approved_by: "rohan"`.
-
----
-
-## 5. Back-fill the schema — dry run first
-
-Everything this pass added is optional with a safe default, so the app works
-without this. Running it makes the defaults explicit and seeds the rate card.
-
-```bash
-cd functions
-npm run backfill -- --uid $DJCF_OWNER_UID            # DRY RUN — writes nothing
-npm run backfill -- --uid $DJCF_OWNER_UID --apply    # only after you've read it
-```
-
-The dry run prints every change with a reason. Read the lines marked
-**FLAGGED**: those are packages priced at $0, which it will treat as
-*included* items. If one of them is actually a missing price, fix it in the
-app before applying.
-
-It never overwrites an existing value, never resets the invoice or contract
-counters, and is idempotent — a second run has nothing to do.
-
----
-
-## 6. Hand Muse the key
-
-See [MCP.md](MCP.md) for the client configuration. Short version: build
-`functions/`, point the MCP client at `functions/lib/src/mcp/stdio.js`, and
-pass `DJCF_API_KEY` through the environment.
-
----
-
-## Verifying it yourself
-
-A checklist you can work through in about five minutes.
-
-```bash
-# 1. The emulator, with no cloud involved at all
-cd functions
-npm run test:emulator        # needs Java; 12 checks against real Firestore
-
-# 2. Health, unauthenticated
-curl -s $API/health
-
-# 3. Identity — confirms the key, its scopes and your business
-curl -s "$API/api/v1/me" -H "Authorization: Bearer $KEY"
-
-# 4. What needs attention right now
-curl -s "$API/api/v1/needs-attention" -H "Authorization: Bearer $KEY" | head -40
-
-# 5. A test enquiry, then check it in the app under Clients
-curl -s -X POST "$API/api/v1/inquiries" -H "Authorization: Bearer $KEY" \
-  -H "Content-Type: application/json" -H "Idempotency-Key: my-test-1" \
-  -d '{"client":{"name":"Test Enquiry"},"lead_source":"other",
-       "gig":{"type":"Test","date":"2028-01-01"}}'
-
-# 6. Send it again with the same Idempotency-Key — no second client appears
-#    (the response repeats, with Idempotent-Replay: true)
-
-# 7. Prove a gate holds: this must fail with 422
-curl -s -X PATCH "$API/api/v1/gigs/THAT_GIG_ID" -H "Authorization: Bearer $KEY" \
-  -H "Content-Type: application/json" -d '{"status":"booked"}'
-
-# 8. Revoke, and watch the next request fail with 401
-npm run api-key:revoke -- --name muse
-curl -s "$API/api/v1/me" -H "Authorization: Bearer $KEY"
-```
-
-Then delete the test client in the app.
+5. Edit the test client in the app while it is open on another device. Both
+   changes survive.
+6. Open an existing invoice, a live quote link and a signed contract. They
+   read as they did before.
+7. Delete the test gig and client in the app.
 
 ---
 
 ## Rolling back
 
-**The function.** Cloud Functions keeps previous versions:
+- **Stop the agent:** revoke its key.
+- **Stop the API:** the app keeps working without it.
 
-```bash
-gcloud functions deploy api --source=. --region=us-central1   # redeploy a known-good build
-# or remove it entirely:
-firebase functions:delete api --region us-central1
-```
+  ```bash
+  firebase functions:delete api onAccountChange onContractSigned dailySweep retryWebhooks --region us-central1
+  ```
 
-Deleting the function stops the API dead. The web app is untouched by it —
-they share data, not code.
-
-**The rules.** Firebase Console → Firestore → Rules → History, and republish
-any earlier version. Note that reverting past this pass's change re-breaks
-API-key creation in the app.
-
-**The front-end.** It deploys from GitHub Pages on push:
-
-```bash
-git revert <commit> && git push
-```
-
-**The data.** Take a backup first — `GET /api/v1/export` with an admin key
-gives you the whole account as JSON. The backfill is additive, so there is
-nothing to undo structurally; if you want a field gone, remove it in the
-Firestore console.
-
----
-
-## What is not deployed and not running
-
-Stated plainly so nothing here is a surprise:
-
-- Nothing in this pass has been deployed. No function, no rule, no index.
-- No migration has been run against your data.
-- No email, invoice or contract has been sent to anyone.
-- The API has never run against your live Firestore — only against the
-  emulator and an in-memory store.
+- **Go back a version:** check out the earlier commit and deploy again.
+- **Rules:** Firebase console → Firestore → Rules → History. The previous
+  version brings back the API-key bug.
+- **Web app:** `git revert` the commit on the default branch and push. Revoke
+  API keys first, because the older app can overwrite what the API writes.
+- **Data:** restore the backup from step 2 in the app. The new fields are
+  additions, so leaving them in place is harmless.

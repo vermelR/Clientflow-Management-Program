@@ -1,8 +1,8 @@
 # ClientFlow — current-state audit
 
-Written before any code in this pass was changed, by reading the repository at
-commit `86e68ae`. Everything below is what the code actually does today, not what
-it is supposed to do. Where this contradicts the brief, the contradiction is
+Sections 1 to 8 describe the repository as it was at commit `86e68ae`, before
+the API work: what the code actually did, not what it was supposed to do.
+Section 11 lists what has changed since. Where this contradicts the brief, the contradiction is
 called out and the existing behaviour wins.
 
 ---
@@ -190,16 +190,19 @@ the mapping is one line in each direction. A package gains
 `pricing_status: "set" | "tbd" | "included"` and `included_in_package_id`
 additively, so a TBD add-on can be represented without quoting $0.
 
+Later change: a $0 line that is not a TBD item is also treated as included, as
+the brief asks, and the app now prints **Included** where it printed `COMP`.
+
 **9.4 — Money in cents.**
 Existing data is dollar floats and the web app reads it directly, so converting
 storage would break the live app. Resolution: storage stays dollars; all
 arithmetic inside the API converts to integer cents, computes, and converts back
 once. Rounding is tested (25% of $950 = $237.50).
 
-**9.5 — Sending cannot happen server-side.**
-Resolution: the send endpoints exist, enforce the `send` scope and the approval
-gate, and record the intent (`send_requested_at`, plus a communication and an
-audit entry) — but delivery still happens through the existing browser path.
+**9.5 — Sending email cannot happen server-side.**
+Resolution: the send endpoints enforce the `send` scope and the approval gate,
+publish the client's live page, mark the record sent, log a communication and
+return the link. Emailing it still happens in the browser, or by hand.
 They never fork the Gmail code. This is a real limitation, not a design
 preference, and it is stated in `docs/API.md` and the final report.
 
@@ -224,3 +227,32 @@ front end is not touched.
 4. Nobody edits the account document by hand outside the app and this API.
 5. `schema: 2` is current; new fields are additive and read with defaults, so an
    older app build ignores them harmlessly.
+
+---
+
+## 11. What changed since the audit
+
+**The app's sync.** It used to push its whole copy over the cloud, so an API
+write made while a device was offline, or had a form open, could be lost. It
+now merges both sides inside a transaction (`sync-merge.js`).
+
+**Stored fields, all optional and additive** (`schema` stays `2`):
+
+| Record | Added |
+|---|---|
+| client | `leadSource, referrerName, channelHandle, preferredContact, lastContactAt, nextFollowUpAt` |
+| gig | status `hold`; `inquiryReceivedAt, leadSource, referrerName, channelHandle, dateTbd, holdExpiresAt, decisionDeadline, lastContactAt, nextFollowUpAt, quoteAmount, quoteStatus, quoteSentAt, quoteLines, quoteDiscount, quoteTaxRate, quoteReasons, quoteShare, travelMiles, travelFee, loadInAt, loadInContact, setupAt, depositAmount, depositPaidAt, balanceDueAt, balancePaidAt, needsApproval, needsApprovalReasons, approvedBy, approvedAt, approvedFee` |
+| invoice | `depositDue, bundleGigId, sendRequestedAt, sendRequestedBy, needsApproval, needsApprovalReasons, approvedBy`; items gain `packageId, includedInPackageId`; payments gain `recordedAt` |
+| contract | `bundleGigId, customSections, sendRequestedAt, sendRequestedBy, needsApproval, needsApprovalReasons, approvedBy`; terms gain `depositType, depositValue` |
+| package | `description, isIncluded, includedInPackageId, standalonePrice, pricingStatus, eventTypes, active, sortOrder` |
+| settings | `deposit, overtimeRate, cancelDays, cancelPercent, hotelRequired, paymentMethods, followUpCadence, staleInquiryDays, holdDurationDays, requireApprovalToSend, publicInquiriesEnabled, scheduledJobsEnabled, emailTemplates` |
+| all lists | `deletedAt, updatedAt` |
+
+**New paths:** `djclientflow/{uid}/audit`, `communications`, `webhooks`,
+`webhookDeliveries`, and top-level `idempotencyKeys`.
+
+**A clash to settle.** The open `security-hardening` pull request moves this
+same data to a different layout (`schema: 3`). It and this API cannot both go
+in as they stand. The app and the API both refuse to write to an account whose
+schema is newer than they know, so nothing would be damaged, but the API would
+stop working.

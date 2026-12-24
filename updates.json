@@ -1,6 +1,17 @@
 {
   "updates": [
     {
+      "title": "Changes from two places no longer clash",
+      "date": "2026-12-24",
+      "notes": [
+        "Edits made on another device, or by your assistant, while you have something open are now merged with yours instead of one replacing the other.",
+        "Extras that cost nothing now read Included, in the app and on what clients see, in place of COMP.",
+        "Settings has one deposit rule, a percentage or a flat amount, for new contracts and invoices. Ones you already saved keep their own deposit. Overtime and cancellation defaults are there too.",
+        "Gigs can be on hold, and the list shows when an email, phone number, fee or date is missing.",
+        "A price that differs from your packages is marked as needing your OK before an assistant can send it."
+      ]
+    },
+    {
       "title": "An API for connecting an agent",
       "date": "2026-12-22",
       "notes": [
