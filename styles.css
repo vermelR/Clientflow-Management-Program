@@ -329,7 +329,7 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
 .badge-sent { background: #ebe7e3; color: #43403c; }
 .badge-draft, .badge-cancelled { background: var(--gray-soft); color: var(--muted); }
 .badge-overdue { background: var(--red-soft); color: var(--red); }
-.badge-inquiry, .badge-partial { background: var(--amber-soft); color: var(--amber); }
+.badge-inquiry, .badge-partial, .badge-hold { background: var(--amber-soft); color: var(--amber); }
 
 /* ---------- Payment amounts ---------- */
 .amt-paid { color: var(--green); }
@@ -1307,3 +1307,11 @@ tr.key-dead td { opacity: 0.55; }
   display: block; font-size: 11.5px; line-height: 1.7; margin-top: 6px;
   word-break: break-all; background: none; padding: 0;
 }
+
+/* What a gig or client is still missing, and what is waiting on an OK. */
+.sub.gap { color: var(--amber); }
+.approval-note {
+  background: var(--amber-soft); color: var(--text, inherit);
+  border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-size: 13.5px;
+}
+.approval-note ul { margin: 6px 0 0; padding-left: 18px; }

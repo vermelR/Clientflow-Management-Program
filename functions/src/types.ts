@@ -116,7 +116,7 @@ export interface InvoiceItem {
   name: string;
   qty: number;
   price: number;         // dollars
-  comp: boolean;         // the stored flag; exposed as is_included
+  comp?: boolean;         // the stored flag; exposed as is_included
   details?: { name: string; qty: number }[];
   includedInPackageId?: string;
   packageId?: string;    // the rate-card entry it came from

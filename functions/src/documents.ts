@@ -56,6 +56,8 @@ export function fmtTime(t?: string): string {
 }
 
 const lastDay = (e: Gig) => (e.endDate && e.endDate > e.date ? e.endDate : e.date);
+/** The placeholder date of an undated inquiry is never shown as real. */
+const gigDates = (e: Gig) => (e.dateTbd ? "Date to be confirmed" : fmtDateRange(e.date, lastDay(e)));
 
 function eventSchedule(e?: Gig): ScheduleRow[] {
   return (e?.schedule ?? [])
@@ -75,7 +77,7 @@ function scheduleText(e: Gig): string {
   const rows = eventSchedule(e);
   if (!rows.length) {
     const time = e.startTime ? fmtTime(e.startTime) + (e.endTime ? " – " + fmtTime(e.endTime) : "") : "";
-    return [fmtDateRange(e.date, lastDay(e)), time].filter(Boolean).join("\n");
+    return [gigDates(e), time].filter(Boolean).join("\n");
   }
   const days: { date: string; rows: ScheduleRow[] }[] = [];
   for (const row of rows) {
@@ -127,7 +129,7 @@ export function contractValues(account: Account, ct: Contract): Record<string, s
     clientEmail: c?.email || "",
     clientPhone: c?.phone || "",
     eventTitle: ev?.title || "",
-    eventDate: ev ? fmtDateRange(ev.date, lastDay(ev)) : tbc,
+    eventDate: ev ? gigDates(ev) : tbc,
     eventTime: ev?.startTime ? fmtTime(ev.startTime) + (ev.endTime ? " – " + fmtTime(ev.endTime) : "") : tbc,
     eventVenue: ev ? [ev.venue, ev.address].filter(Boolean).join(" — ") || tbc : tbc,
     eventSchedule: ev ? scheduleText(ev) : tbc,
@@ -193,7 +195,7 @@ export function sharePayload(uid: string, account: Account, inv: Invoice, today:
       // Deliberately no client email or phone: the link may be forwarded.
       billTo: [
         c?.name, c?.company,
-        ev ? `${ev.title} — ${fmtDateRange(ev.date, ev.endDate)}` : "",
+        ev ? `${ev.title} — ${gigDates(ev)}` : "",
         ev?.venue,
       ].filter(Boolean),
       groups: (inv.groups ?? [])

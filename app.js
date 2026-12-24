@@ -129,7 +129,9 @@
     if (!Array.isArray(inv.payments)) inv.payments = [];
     if (inv.status === "paid" && !inv.payments.length) {
       inv.payments.push({
-        id: uid(),
+        // The same id every time: this runs on every load, and a new one
+        // each time would look like an edit.
+        id: `legacy-${inv.id}`,
         date: inv.paidDate || inv.issueDate || todayISO(),
         amount: invTotal(inv),
         method: "",
@@ -142,7 +144,7 @@
   let state = load();
 
   function emptyState() {
-    return { settings: defaultSettings(), clients: [], events: [], invoices: [], contracts: [], packages: [] };
+    return { settings: defaultSettings(), clients: [], events: [], invoices: [], contracts: [], packages: [], trash: {} };
   }
 
   function load() {
@@ -167,6 +169,7 @@
       invoices: parsed.invoices || [],
       contracts: parsed.contracts || [],
       packages: parsed.packages || [],
+      trash: parsed.trash || {},
     };
     try {
       base.invoices = base.invoices.map(migrateInvoice);
@@ -266,7 +269,14 @@
   }
 
   // Every date a gig occupies, so multi-day bookings fill the calendar.
+  // An inquiry with no date yet is filed under the day it arrived. That
+  // day is never shown, least of all to a client, as if it were the gig's.
+  function fmtGigDates(e) {
+    return e.dateTbd ? "Date to be confirmed" : fmtDateRange(e.date, eventEnd(e));
+  }
+
   function eventDays(e) {
+    if (e.dateTbd) return [];
     const days = [e.date];
     let cursor = e.date;
     const last = eventEnd(e);
@@ -330,7 +340,7 @@
     const days = scheduleByDate(e);
     if (!days.length) {
       const time = e.startTime ? fmtTime(e.startTime) + (e.endTime ? " – " + fmtTime(e.endTime) : "") : "";
-      return [fmtDateRange(e.date, eventEnd(e)), time].filter(Boolean).join("\n");
+      return [fmtGigDates(e), time].filter(Boolean).join("\n");
     }
     return days
       .map(day => [fmtDate(day.date), ...day.rows.map(r => scheduleRowLine(r, e))].join("\n"))
@@ -440,12 +450,19 @@
 
   /* ---------------- Invoice math & status ---------------- */
 
+  // A $0 line is something thrown in, not a missing price: it reads
+  // "Included" to the client, never "$0.00" and never "COMP".
+  function isIncluded(it) { return !!it.comp || !Number(it.price); }
+
   function itemAmount(it) {
     if (it.comp) return 0;
-    return (Number(it.price) || 0) * (Number(it.qty) || 1);
+    return toCent(toCent(Number(it.price) || 0) * (Number(it.qty) || 1));
   }
+  // Every figure is a whole number of cents, as it is in the API, so the
+  // two can never show a client totals a penny apart.
+  function toCent(n) { return Math.round(n * 100) / 100; }
   function groupSum(g) {
-    return (g.items || []).reduce((s, it) => s + itemAmount(it), 0);
+    return toCent((g.items || []).reduce((s, it) => s + itemAmount(it), 0));
   }
   // Hoisted declaration on purpose: load() runs migration before this
   // point in the file, and that path calls invTotal → invSubtotal.
@@ -454,17 +471,17 @@
   function invSubtotal(inv) {
     // An uploaded PDF has no line items — its total is typed in by hand.
     if (isUploaded(inv)) return Number(inv.manualTotal) || 0;
-    return (inv.groups || []).reduce((s, g) => s + groupSum(g), 0);
+    return toCent((inv.groups || []).reduce((s, g) => s + groupSum(g), 0));
   }
   function invTax(inv) {
     if (isUploaded(inv)) return 0;
-    return invSubtotal(inv) * ((Number(inv.taxRate) || 0) / 100);
+    return Math.round(Math.round(invSubtotal(inv) * 100) * (Number(inv.taxRate) || 0) / 100) / 100;
   }
   function invDiscountTotal(inv) {
     if (isUploaded(inv)) return 0;
-    return (inv.discounts || []).reduce((s, d) => s + Math.abs(Number(d.amount) || 0), 0);
+    return toCent((inv.discounts || []).reduce((s, d) => s + Math.abs(Number(d.amount) || 0), 0));
   }
-  function invTotal(inv) { return invSubtotal(inv) + invTax(inv) - invDiscountTotal(inv); }
+  function invTotal(inv) { return toCent(invSubtotal(inv) + invTax(inv) - invDiscountTotal(inv)); }
 
   /* ---------------- Dashboard totals ----------------
      One place where the headline figures are worked out. The dashboard
@@ -479,7 +496,7 @@
     const events = state.events || [];
 
     const upcoming = events
-      .filter(e => eventEnd(e) >= today && e.status !== "cancelled" && e.status !== "completed")
+      .filter(e => !e.dateTbd && eventEnd(e) >= today && e.status !== "cancelled" && e.status !== "completed")
       .sort((a, b) => a.date.localeCompare(b.date));
 
     return {
@@ -540,7 +557,7 @@
   /* ---------------- Payments (deposits & partial payments) ---------------- */
 
   function invPaid(inv) {
-    return (inv.payments || []).reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    return toCent((inv.payments || []).reduce((s, p) => s + (Number(p.amount) || 0), 0));
   }
   // Rounded to cents so float dust never leaves a $0.00 balance "unpaid".
   function invBalance(inv) {
@@ -771,7 +788,7 @@
             <tbody>
               ${upcoming.slice(0, 6).map(e => `
                 <tr class="clickable" data-open-event="${e.id}">
-                  <td class="nowrap">${fmtDateShort(e.date)}${isMultiDay(e) ? `<span class="sub">through ${fmtDateShort(eventEnd(e))}</span>` : e.startTime ? `<span class="sub">${fmtTime(e.startTime)}</span>` : ""}</td>
+                  <td class="nowrap">${e.dateTbd ? "Date TBD" : fmtDateShort(e.date)}${isMultiDay(e) ? `<span class="sub">through ${fmtDateShort(eventEnd(e))}</span>` : e.startTime ? `<span class="sub">${fmtTime(e.startTime)}</span>` : ""}</td>
                   <td>${escapeHtml(e.title)}<span class="sub">${escapeHtml(e.venue || "")}</span></td>
                   <td>${escapeHtml(clientName(e.clientId))}</td>
                   <td>${badge(e.status)}</td>
@@ -853,7 +870,7 @@
               return `
               <tr class="clickable" data-open-client="${c.id}">
                 <td><strong>${escapeHtml(c.name)}</strong>${c.company ? `<span class="sub">${escapeHtml(c.company)}</span>` : ""}</td>
-                <td>${escapeHtml(c.email || "—")}<span class="sub">${escapeHtml(c.phone || "")}</span></td>
+                <td>${escapeHtml(c.email || "—")}<span class="sub">${escapeHtml(c.phone || "")}</span>${gapsHtml(missingContact(c))}</td>
                 <td>${gigs.length}</td>
                 <td class="right nowrap">${money(paid)}</td>
                 <td class="right nowrap">
@@ -965,6 +982,9 @@
         <div class="detail-item"><div class="lbl">Phone</div><div class="val">${escapeHtml(c.phone || "—")}</div></div>
         <div class="detail-item"><div class="lbl">Company</div><div class="val">${escapeHtml(c.company || "—")}</div></div>
         <div class="detail-item"><div class="lbl">Source</div><div class="val">${escapeHtml(c.source || "—")}</div></div>
+        ${c.leadSource ? `<div class="detail-item"><div class="lbl">Lead source</div><div class="val">${escapeHtml(c.leadSource[0].toUpperCase() + c.leadSource.slice(1))}${c.referrerName ? `<span class="sub">Referred by ${escapeHtml(c.referrerName)}</span>` : ""}</div></div>` : ""}
+        ${c.channelHandle ? `<div class="detail-item"><div class="lbl">Handle</div><div class="val">${escapeHtml(c.channelHandle)}</div></div>` : ""}
+        <div class="detail-item"><div class="lbl">Reach them by</div><div class="val">${escapeHtml(c.preferredContact || "email")}</div></div>
         ${plannerEmail(c) ? `<div class="detail-item"><div class="lbl">Planner</div>
           <div class="val">${plannerName(c) ? escapeHtml(plannerName(c)) + "<br>" : ""}<a href="mailto:${escapeHtml(plannerEmail(c))}">${escapeHtml(plannerEmail(c))}</a>
           <span class="sub">Copied on quotes &amp; invoices, not contracts</span></div>
@@ -977,7 +997,7 @@
       <div class="section-label">Gigs (${gigs.length})</div>
       ${gigs.length ? `<div class="table-wrap"><table><tbody>
         ${gigs.map(e => `<tr class="clickable" data-open-event="${e.id}">
-          <td class="nowrap">${escapeHtml(fmtDateRange(e.date, eventEnd(e)))}</td><td>${escapeHtml(e.title)}</td><td>${badge(e.status)}</td>
+          <td class="nowrap">${escapeHtml(fmtGigDates(e))}</td><td>${escapeHtml(e.title)}</td><td>${badge(e.status)}</td>
         </tr>`).join("")}
       </tbody></table></div>` : `<div class="notes-box">No gigs yet for this client.</div>`}
 
@@ -1026,14 +1046,14 @@
   function renderEvents(root) {
     const today = todayISO();
     let list = [...state.events];
-    if (eventFilter === "upcoming") list = list.filter(e => eventEnd(e) >= today && e.status !== "cancelled");
-    else if (eventFilter === "past") list = list.filter(e => eventEnd(e) < today);
+    if (eventFilter === "upcoming") list = list.filter(e => (e.dateTbd || eventEnd(e) >= today) && e.status !== "cancelled");
+    else if (eventFilter === "past") list = list.filter(e => !e.dateTbd && eventEnd(e) < today);
     else if (eventFilter !== "all") list = list.filter(e => e.status === eventFilter);
     list.sort((a, b) => eventFilter === "past" ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date));
 
     const chips = [
       ["upcoming", "Upcoming"], ["all", "All"], ["inquiry", "Inquiries"],
-      ["booked", "Booked"], ["completed", "Completed"], ["past", "Past"],
+      ["hold", "Holds"], ["booked", "Booked"], ["completed", "Completed"], ["past", "Past"],
     ];
 
     root.innerHTML = `
@@ -1057,8 +1077,8 @@
           <tbody>
             ${list.map(e => `
               <tr class="clickable" data-open-event="${e.id}">
-                <td class="nowrap">${isMultiDay(e) ? escapeHtml(fmtDateRange(e.date, eventEnd(e))) : fmtDateShort(e.date)}${e.startTime ? `<span class="sub">${fmtTime(e.startTime)}${e.endTime ? " – " + fmtTime(e.endTime) : ""}</span>` : ""}</td>
-                <td><strong>${escapeHtml(e.title)}</strong><span class="sub">${escapeHtml(e.type || "")}</span></td>
+                <td class="nowrap">${e.dateTbd ? "Date TBD" : isMultiDay(e) ? escapeHtml(fmtGigDates(e)) : fmtDateShort(e.date)}${e.startTime ? `<span class="sub">${fmtTime(e.startTime)}${e.endTime ? " – " + fmtTime(e.endTime) : ""}</span>` : ""}</td>
+                <td><strong>${escapeHtml(e.title)}</strong><span class="sub">${escapeHtml(e.type || "")}</span>${isOpenGig(e) ? gapsHtml(gigGaps(e)) : ""}${e.needsApproval ? `<span class="sub gap">Needs your OK</span>` : ""}</td>
                 <td>${escapeHtml(clientName(e.clientId))}</td>
                 <td>${escapeHtml(e.venue || "—")}</td>
                 <td class="right nowrap">${gigRevenue(e) ? money(gigRevenue(e)) : "—"}</td>
@@ -1098,6 +1118,41 @@
     return [...state.events]
       .filter(e => e.id === keepId || !(e.status === "completed" && gigSettled(e)))
       .sort((a, b) => b.date.localeCompare(a.date));
+  }
+
+  /* ---------- What is still missing ----------
+     The same gaps the API reports, shown where they get filled in. Email
+     comes first: contracts and invoices go there. */
+
+  function missingContact(c) {
+    if (!c) return [];
+    return [!String(c.email || "").trim() && "email", !String(c.phone || "").trim() && "phone"].filter(Boolean);
+  }
+  function gigGaps(e) {
+    return [
+      ...missingContact(clientById(e.clientId)).map(x => `client's ${x}`),
+      e.dateTbd && "date", !gigRevenue(e) && "fee",
+    ].filter(Boolean);
+  }
+  const isOpenGig = e => e.status === "inquiry" || e.status === "hold";
+  const gapsHtml = gaps => (gaps.length ? `<span class="sub gap">Missing ${escapeHtml(gaps.join(", "))}</span>` : "");
+  const instantDay = iso => (iso ? fmtDate(isoDay(new Date(iso))) : "");
+  const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const QUOTE_LABEL = { draft: "Drafted, not sent", sent: "Sent", accepted: "Accepted", declined: "Declined" };
+
+  function pipelineHtml(e) {
+    const row = (label, value) => (value ? `<div class="detail-item"><div class="lbl">${label}</div><div class="val">${value}</div></div>` : "");
+    const reasons = e.needsApproval ? (e.needsApprovalReasons || []) : [];
+    const rows = [
+      row("Hold expires", e.status === "hold" ? instantDay(e.holdExpiresAt) : ""),
+      row("Next follow-up", isOpenGig(e) ? instantDay(e.nextFollowUpAt) : ""),
+      row("Quote", e.quoteAmount != null ? `${money(e.quoteAmount)}<span class="sub">${escapeHtml(QUOTE_LABEL[e.quoteStatus] || "")}</span>` : ""),
+      row("Deposit", e.depositAmount != null ? `${money(e.depositAmount)}<span class="sub">${e.depositPaidAt ? "Received" : "Not received yet"}</span>` : ""),
+    ].join("");
+    const gaps = isOpenGig(e) ? gigGaps(e) : [];
+    return `${reasons.length ? `<div class="approval-note"><strong>Needs your OK before it goes out</strong><ul>${reasons.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul></div>` : ""}
+      ${gaps.length ? `<div class="approval-note">Still missing: ${escapeHtml(gaps.join(", "))}</div>` : ""}
+      ${rows ? `<div class="detail-grid">${rows}</div>` : ""}`;
   }
 
   function gigNote(e) {
@@ -1321,6 +1376,9 @@
         if (picked) data[key] = new Date(picked + "T12:00:00").toISOString();
         else if (ev) delete ev[key];
       }
+      // Choosing a date settles it; saving something else about a gig
+      // that has none does not.
+      if (ev && ev.dateTbd && (data.date !== ev.date || !["inquiry", "cancelled"].includes(data.status))) delete ev.dateTbd;
       if (data.endDate && data.endDate < data.date) {
         toast("The end date can't be before the start date");
         return;
@@ -1372,8 +1430,9 @@
 
     openModal(modalShell(e.title, `
       <div style="margin-bottom:14px">${badge(e.status)}</div>
+      ${pipelineHtml(e)}
       <div class="detail-grid">
-        <div class="detail-item"><div class="lbl">Date${isMultiDay(e) ? "s" : ""}</div><div class="val">${isMultiDay(e) ? escapeHtml(fmtDateRange(e.date, eventEnd(e))) : fmtDateShort(e.date)}</div></div>
+        <div class="detail-item"><div class="lbl">Date${isMultiDay(e) ? "s" : ""}</div><div class="val">${e.dateTbd ? "To be confirmed" : isMultiDay(e) ? escapeHtml(fmtGigDates(e)) : fmtDateShort(e.date)}</div></div>
         <div class="detail-item"><div class="lbl">Time</div><div class="val">${hasSchedule(e)
           ? `${eventSchedule(e).length} functions <span style="color:var(--muted);font-size:12.5px">(below)</span>`
           : e.startTime ? fmtTime(e.startTime) + (e.endTime ? " – " + fmtTime(e.endTime) : "") : "—"}</div></div>
@@ -1559,7 +1618,7 @@
           name: ev.title,
           // Only seed the price when nothing has been invoiced yet —
           // otherwise a second invoice would repeat the first.
-          items: [{ name: `DJ services — ${fmtDate(ev.date)}`, qty: 1, price: gigIsInvoiced(ev) ? "" : (ev.fee || ""), comp: false, details: [] }],
+          items: [{ name: `DJ services — ${fmtGigDates(ev)}`, qty: 1, price: gigIsInvoiced(ev) ? "" : (ev.fee || ""), comp: false, details: [] }],
         }];
       }
       draft = { groups, discounts: [], hotelEnabled: true, hotelText: s.hotelText };
@@ -1587,7 +1646,7 @@
         </div>
 
         <div class="section-label">Events / line items
-          <span class="section-hint">Group items under each event (Sangeet, Reception…). Included items show on the invoice without a price. COMP = included free.</span>
+          <span class="section-hint">Group items under each event (Sangeet, Reception…). Included items show on the invoice without a price. Tick “Included” for anything thrown in free; a $0 line reads “Included” too.</span>
         </div>
         <div id="invGroups"></div>
         <button type="button" class="btn btn-sm" id="addGroup">+ Add event / section</button>
@@ -1663,8 +1722,8 @@
                 <input class="ed" data-g="${gi}" data-i="${ii}" data-f="name" value="${escapeHtml(it.name)}" placeholder="Package / item (e.g. Sound Package)">
                 <input class="ed" type="number" min="0" step="0.5" data-g="${gi}" data-i="${ii}" data-f="qty" value="${escapeHtml(it.qty)}" title="Qty">
                 <input class="ed" type="number" min="0" step="0.01" data-g="${gi}" data-i="${ii}" data-f="price" value="${escapeHtml(it.comp ? "" : it.price)}" placeholder="Price" ${it.comp ? "disabled" : ""}>
-                <label class="comp-toggle" title="Complimentary — shows COMP on invoice">
-                  <input type="checkbox" class="ed" data-g="${gi}" data-i="${ii}" data-f="comp" ${it.comp ? "checked" : ""}> COMP
+                <label class="comp-toggle" title="Thrown in free — the client sees “Included”">
+                  <input type="checkbox" class="ed" data-g="${gi}" data-i="${ii}" data-f="comp" ${it.comp ? "checked" : ""}> Included
                 </label>
                 <button type="button" class="line-action" data-act="save-pkg" data-g="${gi}" data-i="${ii}" title="Save this line as a package">💾</button>
                 <button type="button" class="remove-line" data-act="rm-item" data-g="${gi}" data-i="${ii}" title="Remove item">✕</button>
@@ -2032,13 +2091,13 @@
     (inv.groups || []).forEach(g => {
       const hasItems = g.items.length > 0;
       if (!g.name && !hasItems) return;
-      const anyNonComp = g.items.some(it => !it.comp);
+      const anyNonComp = g.items.some(it => !isIncluded(it));
       const evTotal = !hasItems ? "" : (!anyNonComp ? "Included" : money(groupSum(g)));
       rows += `<tr class="row-event"><td colspan="3">${escapeHtml(g.name || "Services")}</td><td>${evTotal}</td></tr>`;
       g.items.forEach(it => {
         if (!it.name) return;
-        const price = it.comp ? "Included" : money(Number(it.price) || 0);
-        const total = it.comp ? "Included" : money(itemAmount(it));
+        const price = isIncluded(it) ? "Included" : money(Number(it.price) || 0);
+        const total = isIncluded(it) ? "Included" : money(itemAmount(it));
         rows += `<tr class="row-pkg"><td>${escapeHtml(it.name)}</td><td>${it.qty || 1}</td><td>${price}</td><td>${total}</td></tr>`;
         (it.details || []).forEach(dt => {
           if (!dt.name) return;
@@ -2074,7 +2133,7 @@
 
     const billLines = [
       c?.name, c?.company, c?.email, c?.phone,
-      ev ? `${ev.title} — ${fmtDateRange(ev.date, ev.endDate)}` : null,
+      ev ? `${ev.title} — ${fmtGigDates(ev)}` : null,
       ev?.venue,
     ].filter(Boolean).map(l => `<div>${escapeHtml(l)}</div>`).join("") || "<div>N/A</div>";
 
@@ -2377,7 +2436,7 @@
       (inv.groups || []).forEach(g => {
         if (g.name || g.items.length) lines.push(`${g.name || "Services"}:`);
         g.items.forEach(it => {
-          lines.push(`  • ${it.name} — ${it.qty} × ${it.comp ? "Included" : money(it.price)}${it.comp ? "" : " = " + money(itemAmount(it))}`);
+          lines.push(`  • ${it.name} — ${it.qty} × ${isIncluded(it) ? "Included" : money(it.price)}${isIncluded(it) ? "" : " = " + money(itemAmount(it))}`);
           (it.details || []).forEach(dt => lines.push(`      - ${dt.name} × ${dt.qty}`));
         });
       });
@@ -2753,10 +2812,10 @@
       rows += `<tr><td colspan="3" style="${rowStyle}">📎 Invoice attached as a PDF</td><td style="${rowStyle}text-align:right;">${money(invTotal(inv))}</td></tr>`;
     }
     (inv.groups || []).forEach(g => {
-      rows += `<tr><td colspan="3" style="${rowStyle}font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${escapeHtml(g.name || "Services")}</td><td style="${rowStyle}text-align:right;font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${g.items.some(it => !it.comp) ? money(groupSum(g)) : "Included"}</td></tr>`;
+      rows += `<tr><td colspan="3" style="${rowStyle}font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${escapeHtml(g.name || "Services")}</td><td style="${rowStyle}text-align:right;font-weight:bold;color:#e85d26;border-bottom:2px solid #3b7dd8;">${g.items.some(it => !isIncluded(it)) ? money(groupSum(g)) : "Included"}</td></tr>`;
       g.items.forEach(it => {
         if (!it.name) return;
-        rows += `<tr><td style="${rowStyle}padding-left:24px;color:#3b7dd8;">${escapeHtml(it.name)}</td><td style="${rowStyle}text-align:right;">${it.qty || 1}</td><td style="${rowStyle}text-align:right;">${it.comp ? "Included" : money(it.price)}</td><td style="${rowStyle}text-align:right;">${it.comp ? "Included" : money(itemAmount(it))}</td></tr>`;
+        rows += `<tr><td style="${rowStyle}padding-left:24px;color:#3b7dd8;">${escapeHtml(it.name)}</td><td style="${rowStyle}text-align:right;">${it.qty || 1}</td><td style="${rowStyle}text-align:right;">${isIncluded(it) ? "Included" : money(it.price)}</td><td style="${rowStyle}text-align:right;">${isIncluded(it) ? "Included" : money(itemAmount(it))}</td></tr>`;
         (it.details || []).forEach(dt => {
           if (!dt.name) return;
           rows += `<tr><td style="${rowStyle}padding-left:44px;color:#666;font-size:13px;">${escapeHtml(dt.name)}</td><td style="${rowStyle}text-align:right;color:#666;font-size:13px;">${dt.qty || 1}</td><td style="${rowStyle}"></td><td style="${rowStyle}"></td></tr>`;
@@ -3004,7 +3063,7 @@
                   : `${continues ? "↳ " : e.startTime ? fmtTime(e.startTime).replace(" ", "") + " " : ""}${escapeHtml(e.title)}`;
                 return `
                 <div class="cal-event status-${e.status}${isCall(e) ? " type-call" : ""}${continues ? " continues" : ""}" data-open-event="${e.id}"
-                     title="${escapeHtml(e.title)} — ${escapeHtml(clientName(e.clientId))}${isMultiDay(e) ? ` (${fmtDateRange(e.date, eventEnd(e))})` : ""}${today.length ? "\n" + today.map(r => scheduleRowLine(r, e)).join("\n") : ""}">
+                     title="${escapeHtml(e.title)} — ${escapeHtml(clientName(e.clientId))}${isMultiDay(e) ? ` (${fmtGigDates(e)})` : ""}${today.length ? "\n" + today.map(r => scheduleRowLine(r, e)).join("\n") : ""}">
                   ${label}
                 </div>
                 ${today.map(r => `<div class="cal-sub" data-open-event="${e.id}" title="${escapeHtml(scheduleRowLine(r, e))}">
@@ -3063,7 +3122,7 @@
       <div style="margin-bottom:12px"><span class="badge badge-sent">From Google Calendar</span>
         ${e.fromCalendly ? `<span class="badge badge-booked" style="margin-left:6px">Calendly booking</span>` : ""}</div>
       <div class="detail-grid">
-        <div class="detail-item"><div class="lbl">Date${isMultiDay(e) ? "s" : ""}</div><div class="val">${isMultiDay(e) ? escapeHtml(fmtDateRange(e.date, eventEnd(e))) : fmtDateShort(e.date)}</div></div>
+        <div class="detail-item"><div class="lbl">Date${isMultiDay(e) ? "s" : ""}</div><div class="val">${isMultiDay(e) ? escapeHtml(fmtGigDates(e)) : fmtDateShort(e.date)}</div></div>
         <div class="detail-item"><div class="lbl">Time</div><div class="val">${e.allDay ? "All day" : fmtTime(e.startTime)}</div></div>
         ${e.location ? `<div class="detail-item"><div class="lbl">Where</div><div class="val">${escapeHtml(e.location)}</div></div>` : ""}
         ${guessedClient ? `<div class="detail-item"><div class="lbl">Client</div><div class="val">${escapeHtml(guessedClient.name)}</div></div>` : ""}
@@ -3124,6 +3183,13 @@
                 <input name="depositValue" type="number" min="0" step="0.01" value="${escapeHtml(depositRule().value)}" style="flex:1">
               </div>
             </div>
+            <div class="field"><label>Overtime rate (per hour)</label><input name="overtimeRate" type="number" min="0" step="0.01" value="${escapeHtml(s.overtimeRate ?? 120)}"></div>
+            <div class="field"><label>Free cancellation up to (days)</label><input name="cancelDays" type="number" min="0" value="${escapeHtml(s.cancelDays ?? 7)}"></div>
+            <div class="field"><label>Cancellation fee (%)</label><input name="cancelPercent" type="number" min="0" max="100" value="${escapeHtml(s.cancelPercent ?? 25)}"></div>
+            <div class="field full"><label class="comp-toggle wraps" style="font-size:13.5px">
+              <input type="checkbox" name="requireApprovalToSend" ${s.requireApprovalToSend !== false ? "checked" : ""}>
+              Assistants must have my OK before anything goes to a client. Off, exact rate-card quotes, invoices and contracts can go without asking; anything else still can't.
+            </label></div>
             <div class="field full"><label>Default invoice notes / payment instructions</label>
               <textarea name="paymentInstructions">${escapeHtml(s.paymentInstructions)}</textarea>
             </div>
@@ -3340,13 +3406,18 @@
       const data = Object.fromEntries(new FormData(settingsForm).entries());
       data.taxRate = Number(data.taxRate) || 0;
       data.nextInvoiceNumber = Number(data.nextInvoiceNumber) || 1;
-      data.defaultDueDays = Number(data.defaultDueDays) || 14;
+      data.defaultDueDays = data.defaultDueDays === "" ? 14 : Number(data.defaultDueDays);
       // One deposit rule rather than two: a contract's percentage and an
       // invoice's quick-fill now read the same setting.
       const depType = data.depositType === "flat" ? "flat" : "percent";
       const depValue = Number(data.depositValue);
+      const depOk = data.depositValue !== "" && Number.isFinite(depValue) && depValue >= 0;
       delete data.depositType; delete data.depositValue;
-      data.deposit = { type: depType, value: Number.isFinite(depValue) && depValue >= 0 ? depValue : 25 };
+      data.deposit = { type: depType, value: !depOk ? 25 : depType === "percent" ? Math.min(100, depValue) : depValue };
+      for (const [k, usual] of [["overtimeRate", 120], ["cancelDays", 7], ["cancelPercent", 25]]) {
+        data[k] = data[k] === "" ? usual : Number(data[k]);
+      }
+      data.requireApprovalToSend = settingsForm.requireApprovalToSend.checked;
       data.nextContractNumber = Number(data.nextContractNumber) || 1;
       Object.assign(state.settings, data);
       // These live in their own cards but are saved together.
@@ -3782,7 +3853,7 @@ const firebaseConfig = {
     const today = todayISO();
     const end = addDaysISO(today, REMINDER_WINDOW_DAYS);
     return state.events
-      .filter(e => eventEnd(e) >= today && e.date <= end && e.status !== "cancelled")
+      .filter(e => !e.dateTbd && eventEnd(e) >= today && e.date <= end && e.status !== "cancelled")
       .sort((a, b) => a.date.localeCompare(b.date) || (a.startTime || "").localeCompare(b.startTime || ""))
       .map(e => ({ ev: e, pay: gigPaymentSummary(e) }));
   }
@@ -4055,7 +4126,7 @@ const firebaseConfig = {
     const c = clientById(clientId);
     const ev = eventId ? eventById(eventId) : null;
     const note = ev
-      ? `${ev.title} — ${fmtDate(ev.date)}${ev.venue ? " @ " + ev.venue : ""}`
+      ? `${ev.title} — ${fmtGigDates(ev)}${ev.venue ? " @ " + ev.venue : ""}`
       : c ? `Client: ${c.name}` : "";
     return { c, ev, url: calendlyPrefillUrl(calendlyLink(), { name: c?.name, email: c?.email, note }) };
   }
@@ -4276,6 +4347,18 @@ const firebaseConfig = {
     return (Number(pkg.price) || 0) * (Number(pkg.qty) || 1);
   }
 
+  // Priced, included free, or still to be priced. Older packages carry no
+  // status: a blank price is undecided, $0 is an included extra.
+  function packageStatus(pkg) {
+    const blank = pkg.price === "" || pkg.price == null;
+    if (pkg.pricingStatus === "included" || pkg.isIncluded) return "included";
+    if (pkg.pricingStatus === "tbd" || blank) return "tbd";
+    return Number(pkg.price) === 0 && pkg.pricingStatus === undefined ? "included" : "set";
+  }
+  function packagePriceLabel(pkg) {
+    return { included: "Included", tbd: "Price TBD", set: money(packageTotal(pkg)) }[packageStatus(pkg)];
+  }
+
   function packageSummary(pkg) {
     const d = (pkg.details || []).filter(x => (x.name || "").trim());
     if (!d.length) return "No included items";
@@ -4289,7 +4372,7 @@ const firebaseConfig = {
       name: pkg.name || "",
       qty: Number(pkg.qty) || 1,
       price: pkg.price === "" || pkg.price == null ? "" : Number(pkg.price) || 0,
-      comp: false,
+      comp: packageStatus(pkg) === "included",
       details: (pkg.details || [])
         .filter(d => (d.name || "").trim())
         .map(d => ({ name: d.name, qty: Number(d.qty) || 1 })),
@@ -4381,7 +4464,7 @@ const firebaseConfig = {
                   <span class="pkg-name">${escapeHtml(p.name || "Untitled package")}</span>
                   <span class="pkg-detail">${escapeHtml(packageSummary(p))}</span>
                 </span>
-                <span class="pkg-price">${(p.price === "" || p.price == null) ? "—" : money(packageTotal(p))}</span>
+                <span class="pkg-price">${packagePriceLabel(p)}</span>
                 <span class="pkg-actions">
                   <button type="button" class="btn btn-sm" data-pkg-edit="${p.id}">Edit</button>
                   <button type="button" class="remove-line" data-pkg-del="${p.id}" title="Delete">✕</button>
@@ -4423,6 +4506,12 @@ const firebaseConfig = {
         <div class="form-grid">
           <div class="field full"><label>Package name *</label>
             <input name="name" required value="${escapeHtml(pkg ? pkg.name : "")}" placeholder="e.g. Basic Sound Package">
+          </div>
+          <div class="field"><label>Pricing</label>
+            <select name="pricingStatus">
+              ${[["set", "Has a price"], ["included", "Included free with a package"], ["tbd", "Price to be decided"]].map(([v, label]) =>
+                `<option value="${v}" ${(pkg ? packageStatus(pkg) : "set") === v ? "selected" : ""}>${label}</option>`).join("")}
+            </select>
           </div>
           <div class="field"><label>Usual price</label>
             <input name="price" type="number" min="0" step="0.01" value="${escapeHtml(pkg && pkg.price !== "" ? pkg.price : "")}" placeholder="0.00">
@@ -4488,6 +4577,10 @@ const firebaseConfig = {
           .map(d => ({ name: d.name.trim(), qty: Number(d.qty) || 1 })),
       };
       if (!record.name) { toast("Give the package a name"); return; }
+      // No price at all is a price still to be decided, never a free item.
+      record.pricingStatus = fd.pricingStatus === "set" && record.price === "" ? "tbd" : fd.pricingStatus;
+      record.isIncluded = record.pricingStatus === "included";
+      if (record.pricingStatus !== "set") record.price = "";
 
       if (pkg) Object.assign(pkg, record);
       else packages().unshift({ id: uid(), createdAt: todayISO(), ...record });
@@ -4555,7 +4648,7 @@ const firebaseConfig = {
     ["eventSchedule", "every function, under its own date"],
     ["eventVenues", "each venue with the dates it covers"],
     ["fee", "the agreed fee"],
-    ["depositPercent", "deposit percentage"],
+    ["depositPercent", "deposit — a percentage, or an amount if yours is flat"],
     ["overtimeRate", "overtime rate per hour"],
     ["cancelWindow", "free-cancellation window"],
     ["cancelPercent", "cancellation fee percentage"],
@@ -4584,13 +4677,14 @@ const firebaseConfig = {
       clientEmail: (c && c.email) || "",
       clientPhone: (c && c.phone) || "",
       eventTitle: (ev && ev.title) || "",
-      eventDate: ev ? fmtDateRange(ev.date, eventEnd(ev)) : "To be confirmed",
+      eventDate: ev ? fmtGigDates(ev) : "To be confirmed",
       eventTime: time,
       eventVenue: ev ? [ev.venue, ev.address].filter(Boolean).join(" — ") || "To be confirmed" : "To be confirmed",
       eventSchedule: ev ? scheduleText(ev) : "To be confirmed",
       eventVenues: ev ? venueText(ev) : "To be confirmed",
       fee: money(Number(t.fee) || 0),
-      depositPercent: `${Number(t.depositPercent) || 0}%`,
+      // A flat deposit prints as its amount.
+      depositPercent: t.depositType === "flat" ? money(Number(t.depositValue) || 0) : `${Number(t.depositPercent) || 0}%`,
       overtimeRate: money(Number(t.overtimeRate) || 0),
       cancelWindow: `${Number(t.cancelDays) || 0} days`,
       cancelPercent: `${Number(t.cancelPercent) || 0}%`,
@@ -4925,6 +5019,10 @@ const firebaseConfig = {
       return revenue ? String(revenue) : "";
     }
 
+    // An existing contract keeps the deposit it was drawn up with.
+    const dep = t.depositType === "flat" ? { type: "flat", value: t.depositValue }
+      : t.depositPercent != null ? { type: "percent", value: t.depositPercent } : depositRule();
+
     const suggested = autoFeeFor(eventId, base.invoiceId || "");
     const fee = t.fee != null ? t.fee : suggested;
 
@@ -4954,22 +5052,28 @@ const firebaseConfig = {
           <div class="field"><label>Fee</label>
             <input name="fee" type="number" min="0" step="0.01" value="${escapeHtml(fee)}">
           </div>
-          <div class="field"><label>Deposit (%)</label>
-            <input name="depositPercent" type="number" min="0" max="100" value="${escapeHtml(t.depositPercent != null ? t.depositPercent : (depositRule().type === "percent" ? depositRule().value : 25))}">
+          <div class="field"><label>Deposit</label>
+            <div style="display:flex;gap:8px">
+              <select name="depositType" aria-label="Deposit type" style="flex:0 0 46%">
+                <option value="percent" ${dep.type === "percent" ? "selected" : ""}>Percent</option>
+                <option value="flat" ${dep.type === "flat" ? "selected" : ""}>Flat amount</option>
+              </select>
+              <input name="depositValue" type="number" min="0" step="0.01" value="${escapeHtml(dep.value)}" aria-label="Deposit" style="flex:1">
+            </div>
           </div>
           <div class="field"><label>Overtime rate (per hour)</label>
-            <input name="overtimeRate" type="number" min="0" step="0.01" value="${escapeHtml(t.overtimeRate != null ? t.overtimeRate : 120)}">
+            <input name="overtimeRate" type="number" min="0" step="0.01" value="${escapeHtml(t.overtimeRate != null ? t.overtimeRate : (s.overtimeRate ?? 120))}">
           </div>
           <div class="field"><label>Free cancellation up to (days)</label>
-            <input name="cancelDays" type="number" min="0" value="${escapeHtml(t.cancelDays != null ? t.cancelDays : 7)}">
+            <input name="cancelDays" type="number" min="0" value="${escapeHtml(t.cancelDays != null ? t.cancelDays : (s.cancelDays ?? 7))}">
           </div>
           <div class="field"><label>Cancellation fee (%)</label>
-            <input name="cancelPercent" type="number" min="0" max="100" value="${escapeHtml(t.cancelPercent != null ? t.cancelPercent : 25)}">
+            <input name="cancelPercent" type="number" min="0" max="100" value="${escapeHtml(t.cancelPercent != null ? t.cancelPercent : (s.cancelPercent ?? 25))}">
           </div>
           <div class="field">
             <label>Accommodation</label>
             <label class="comp-toggle" style="font-size:13.5px;margin-top:8px">
-              <input type="checkbox" name="hotelRequired" ${t.hotelRequired ? "checked" : ""}> Client provides a hotel room
+              <input type="checkbox" name="hotelRequired" ${(t.hotelRequired ?? s.hotelRequired) ? "checked" : ""}> Client provides a hotel room
             </label>
           </div>
         </div>
@@ -4999,7 +5103,9 @@ const firebaseConfig = {
         invoiceId: fd.invoiceId || "",
         terms: {
           fee: Number(fd.fee) || 0,
-          depositPercent: Number(fd.depositPercent) || 0,
+          ...(fd.depositType === "flat"
+            ? { depositType: "flat", depositValue: Number(fd.depositValue) || 0 }
+            : { depositType: "percent", depositPercent: Number(fd.depositValue) || 0 }),
           overtimeRate: Number(fd.overtimeRate) || 0,
           cancelDays: Number(fd.cancelDays) || 0,
           cancelPercent: Number(fd.cancelPercent) || 0,
@@ -5214,7 +5320,7 @@ const firebaseConfig = {
     return [
       `Hi ${c ? c.name.split(" ")[0] : "there"},`,
       ``,
-      ev ? `Here is the agreement for ${ev.title} on ${fmtDateRange(ev.date, eventEnd(ev))}.` : `Here is your agreement.`,
+      ev ? `Here is the agreement for ${ev.title} on ${fmtGigDates(ev)}.` : `Here is your agreement.`,
       ``,
       `Read it and sign at the bottom of this page:`,
       url,
@@ -5239,7 +5345,7 @@ const firebaseConfig = {
         </div>
         <div style="padding:24px 32px 6px;font-size:15px;line-height:1.6;">
           Hi ${escapeHtml(c ? c.name.split(" ")[0] : "there")},<br><br>
-          ${ev ? `Here is the agreement for <strong>${escapeHtml(ev.title)}</strong> on ${escapeHtml(fmtDateRange(ev.date, eventEnd(ev)))}.`
+          ${ev ? `Here is the agreement for <strong>${escapeHtml(ev.title)}</strong> on ${escapeHtml(fmtGigDates(ev))}.`
                : "Here is your agreement."}
           Have a read, and sign at the bottom of the page.
         </div>
@@ -5821,7 +5927,7 @@ const firebaseConfig = {
   function eventOptionsAll(selectedId) {
     return [...state.events]
       .sort((a, b) => (b.date || "").localeCompare(a.date || ""))
-      .map(e => `<option value="${e.id}" ${e.id === selectedId ? "selected" : ""}>${escapeHtml(e.title)} — ${escapeHtml(fmtDateRange(e.date, eventEnd(e)))}</option>`)
+      .map(e => `<option value="${e.id}" ${e.id === selectedId ? "selected" : ""}>${escapeHtml(e.title)} — ${escapeHtml(fmtGigDates(e))}</option>`)
       .join("");
   }
 
@@ -6127,12 +6233,12 @@ const firebaseConfig = {
       .map(g => ({
         name: g.name || "",
         total: groupSum(g),
-        allComp: (g.items || []).length > 0 && !(g.items || []).some(it => !it.comp),
+        allComp: (g.items || []).length > 0 && !(g.items || []).some(it => !isIncluded(it)),
         items: (g.items || []).filter(it => it.name).map(it => ({
           name: it.name,
           qty: Number(it.qty) || 1,
           price: Number(it.price) || 0,
-          comp: !!it.comp,
+          comp: isIncluded(it),
           amount: itemAmount(it),
           details: (it.details || []).filter(d => d.name).map(d => ({
             name: d.name, qty: Number(d.qty) || 1,
@@ -6167,7 +6273,7 @@ const firebaseConfig = {
         // Deliberately no client email or phone: the link may be forwarded.
         billTo: [
           c && c.name, c && c.company,
-          ev ? `${ev.title} — ${fmtDateRange(ev.date, ev.endDate)}` : "",
+          ev ? `${ev.title} — ${fmtGigDates(ev)}` : "",
           ev && ev.venue,
         ].filter(Boolean),
         groups,
@@ -6799,6 +6905,7 @@ const firebaseConfig = {
     activeUid = user.uid;
     // Load (or start) this account's own local cache before syncing.
     state = load();
+    loadBase();
     saveLocal();
     loadGoogleToken();     // this account's Gmail permission, not the last one's
     guestDataPendingImport = localStorage.getItem(GUEST_KEY) === "1" ? previousKey : null;
@@ -7067,9 +7174,13 @@ const firebaseConfig = {
       }
       if (!data) return;
       cloud.lastSyncedAt = Date.now();
-      if (data.deviceId === deviceId) { setCloudStatus("live"); return; }
+      // Our own save coming back, or nothing new. Compared by content, not
+      // by device: two tabs of one browser are the same device.
+      if (cloudBase && SYNC.same(normalised(data), cloudBase)) { setCloudStatus("live"); return; }
       applyRemote(data);
-      toast("Updated from another device ☁️");
+      if (data.deviceId !== deviceId) {
+        toast(data.deviceId === "api" ? "Updated through the API ☁️" : "Updated from another device ☁️");
+      }
       setCloudStatus("live");
     }, err => {
       console.error("Sync listener failed", err);
@@ -7090,6 +7201,9 @@ const firebaseConfig = {
     // yet, and is merged rather than thrown away.
     if (remote && (!hasData(state) || (alreadyLinked && !hasUnpushedWork()))) {
       applyRemote(remote);                   // the account's cloud copy is truth
+    } else if (remote && cloudBase) {
+      mergeCloud(remote);                    // both changed since they last agreed
+      flushCloudPush();
     } else if (remote) {
       // This device had its own records: keep both, never drop anything.
       try { localStorage.setItem(PRELINK_BACKUP_KEY, JSON.stringify(state)); } catch { /* quota */ }
@@ -7136,18 +7250,73 @@ const firebaseConfig = {
     render();
   }
 
+  /* What the cloud last held that this device has taken in: the common
+     ground a merge is measured from. Kept beside the account's data, so
+     work done offline still merges properly after a reload. */
+  const SYNC = window.DJCF_SYNC;
+  let cloudBase = null;
+  let baseSeq = 0;
+  function baseKey() { return storageKey() + ".base"; }
+  function setBase(snapshot) {
+    cloudBase = snapshot;
+    baseSeq++;
+    try { localStorage.setItem(baseKey(), JSON.stringify(snapshot)); }
+    // An out-of-date base is worse than none: it would undo changes.
+    catch { try { localStorage.removeItem(baseKey()); } catch { /* ignore */ } }
+  }
+  function loadBase() {
+    try { cloudBase = JSON.parse(localStorage.getItem(baseKey()) || "null"); } catch { cloudBase = null; }
+  }
+
   function remoteToState(data) {
     const keptLocal = {};
     LOCAL_ONLY_SETTINGS.forEach(k => { keptLocal[k] = state.settings[k]; });
-    const contracts = data.contracts || [];
-    return {
-      settings: { ...defaultSettings(), ...(data.settings || {}), ...keptLocal },
-      clients: data.clients || [],
-      events: data.events || [],
-      invoices: (data.invoices || []).map(migrateInvoice),
-      contracts,
-      packages: data.packages || [],
-    };
+    const next = { settings: { ...defaultSettings(), ...(data.settings || {}), ...keptLocal }, trash: {} };
+    // A record deleted through the API is only marked, so it can be
+    // restored. It is set aside here and goes back up with every save.
+    SYNC.LISTS.forEach(key => {
+      const all = data[key] || [];
+      next[key] = all.filter(r => !r.deletedAt);
+      next.trash[key] = all.filter(r => r.deletedAt);
+    });
+    next.invoices = next.invoices.map(migrateInvoice);
+    return next;
+  }
+
+  // This device's data in the shape the cloud document holds it.
+  function stateToCloud(from) {
+    const settings = { ...from.settings };
+    LOCAL_ONLY_SETTINGS.forEach(k => delete settings[k]);
+    const out = { settings };
+    SYNC.LISTS.forEach(key => { out[key] = [...(from[key] || []), ...((from.trash || {})[key] || [])]; });
+    return JSON.parse(JSON.stringify(out));
+  }
+  const normalised = data => stateToCloud(remoteToState(JSON.parse(JSON.stringify(data))));
+
+  /* Takes new contents into the records already in memory rather than
+     swapping them for copies. An open form holds on to its record, and
+     would otherwise save into one that no longer belongs to anything. */
+  function adopt(next) {
+    SYNC.LISTS.forEach(key => {
+      const have = new Map((state[key] || []).map(r => [r.id, r]));
+      next[key] = next[key].map(rec => {
+        const old = have.get(rec.id);
+        if (!old) return rec;
+        Object.keys(old).forEach(k => { if (!(k in rec)) delete old[k]; });
+        return Object.assign(old, rec);
+      });
+    });
+    state = next;
+    cloud.applyingRemote = true;
+    try { saveLocal(); render(); } finally { cloud.applyingRemote = false; }
+  }
+
+  function mergeCloud(data) {
+    const theirs = normalised(data);
+    adopt(remoteToState(SYNC.merge(cloudBase, stateToCloud(state), theirs).data));
+    setBase(theirs);
+    cloud.lastSyncedAt = Date.now();
+    watchContracts();
   }
 
   /* Replacing local state with the cloud copy is only safe when the
@@ -7156,19 +7325,13 @@ const firebaseConfig = {
      be able to delete work that was only ever saved on this device. */
   function applyRemote(data) {
     if (hasUnpushedWork() && hasRecords(state)) {
-      mergeRemoteIntoLocal(data);
+      if (cloudBase) mergeCloud(data); else mergeRemoteIntoLocal(data);
       flushCloudPush();
       return;
     }
     stashRescueCopy("replaced by the cloud copy");
-    cloud.applyingRemote = true;
-    try {
-      state = remoteToState(data);
-      saveLocal();
-      render();
-    } finally {
-      cloud.applyingRemote = false;
-    }
+    adopt(remoteToState(data));
+    setBase(normalised(data));
     cloud.lastSyncedAt = Date.now();
     // A contract sent from another device needs watching from this one too.
     watchContracts();
@@ -7195,16 +7358,16 @@ const firebaseConfig = {
   function mergeRemoteIntoLocal(data) {
     const remote = remoteToState(data);
     let added = 0;
-    ["clients", "events", "invoices", "contracts", "packages"].forEach(key => {
+    SYNC.LISTS.forEach(key => {
+      const gone = new Set((remote.trash[key] || []).map(r => r.id));
       const merged = new Map((remote[key] || []).map(r => [r.id, r]));
       (state[key] || []).forEach(localRec => {
-        if (!merged.has(localRec.id)) { merged.set(localRec.id, localRec); added++; }
+        if (!merged.has(localRec.id) && !gone.has(localRec.id)) { merged.set(localRec.id, localRec); added++; }
       });
       remote[key] = [...merged.values()];
     });
-    state = remote;
-    saveLocal();
-    render();
+    adopt(remote);
+    setBase(normalised(data));
     return added;
   }
 
@@ -7255,21 +7418,33 @@ const firebaseConfig = {
   async function pushCloud(silent = false) {
     if (!cloud.docRef || !cloud.fs) return;
     const carrying = pushSeq;
-    const settings = { ...state.settings };
-    LOCAL_ONLY_SETTINGS.forEach(k => delete settings[k]);
-    const payload = {
-      settings, clients: state.clients, events: state.events, invoices: state.invoices,
-      contracts: state.contracts || [],
-      packages: state.packages || [],
-      deviceId, updatedAt: cloud.fs.serverTimestamp(), schema: 2,
-    };
-    if (JSON.stringify(payload).length > CLOUD_DOC_LIMIT) {
-      setCloudStatus("error", "Your data is too large to sync — a big logo image is the usual cause.");
-      if (!silent) toast("Too large to sync — try a smaller logo image");
-      return;
-    }
+    const mine = stateToCloud(state);
+    const startedAt = baseSeq;
+    let landed = null;
     try {
-      await cloud.fs.setDoc(cloud.docRef, payload);
+      // Read, merge and write as one step: anything the API or another
+      // device saved since the last sync is kept, not written over.
+      await cloud.fs.runTransaction(cloud.db, async tx => {
+        const snap = await tx.get(cloud.docRef);
+        const found = snap.exists() ? snap.data() : null;
+        if (found && Number(found.schema) > 2) throw new Error("Your data has moved to a newer version — reload the app.");
+        const theirs = found ? normalised(found) : null;
+        landed = !theirs ? { data: mine, renumbered: [] }
+          : SYNC.merge(cloudBase || SYNC.unionBase(mine, theirs), mine, theirs);
+        if (theirs && SYNC.same(landed.data, theirs)) return;
+        const payload = { ...landed.data, deviceId, updatedAt: cloud.fs.serverTimestamp(), schema: 2 };
+        if (JSON.stringify(payload).length > CLOUD_DOC_LIMIT) {
+          throw new Error("Your data is too large to sync — a big logo image is the usual cause.");
+        }
+        tx.set(cloud.docRef, payload);
+      });
+      // Bring back whatever the merge picked up, around anything typed
+      // while the save was in flight.
+      const here = stateToCloud(state);
+      const next = SYNC.merge(mine, here, landed.data).data;
+      if (!SYNC.same(next, here)) adopt(remoteToState(next));
+      if (baseSeq === startedAt) setBase(landed.data);
+      landed.renumbered.forEach(x => toast(`${x.from} was already taken, so yours is now ${x.to}`));
       pushedSeq = Math.max(pushedSeq, carrying);
       if (pushSeq <= pushedSeq) clearUnpushed();
       cloud.lastSyncedAt = Date.now();
@@ -7278,6 +7453,7 @@ const firebaseConfig = {
       setCloudStatus("live");
     } catch (e) {
       console.error("Cloud push failed", e);
+      if (!silent && /too large/.test(e?.message || "")) toast("Too large to sync — try a smaller logo image");
       // The work stays above the line, so it goes up on the next try
       // rather than being forgotten.
       setCloudStatus(navigator.onLine ? "error" : "live",

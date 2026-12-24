@@ -77,11 +77,11 @@
 
     (d.groups || []).forEach(g => {
       const hasItems = (g.items || []).length > 0;
-      const groupTotal = !hasItems ? "" : (g.allComp ? "COMP" : money(g.total));
+      const groupTotal = !hasItems ? "" : (g.allComp || !Number(g.total) ? "Included" : money(g.total));
       rows += `<tr class="row-event"><td colspan="3">${esc(g.name || "Services")}</td><td>${groupTotal}</td></tr>`;
       (g.items || []).forEach(it => {
-        const price = it.comp ? "COMP" : money(it.price);
-        const total = it.comp ? "COMP" : money(it.amount);
+        const price = it.comp || !Number(it.price) ? "Included" : money(it.price);
+        const total = it.comp || !Number(it.price) ? "Included" : money(it.amount);
         rows += `<tr class="row-pkg"><td>${esc(it.name)}</td><td>${it.qty || 1}</td><td>${price}</td><td>${total}</td></tr>`;
         (it.details || []).forEach(dt => {
           rows += `<tr class="row-equip"><td>${esc(dt.name)}</td><td>${dt.qty || 1}</td><td></td><td></td></tr>`;

@@ -682,7 +682,7 @@ export function computeDashboard(account: Account, today: LocalDate, now: Date):
       packages: packages.length,
       upcomingGigs: gigs.filter(g => {
         const last = g.endDate && g.endDate > g.date ? g.endDate : g.date;
-        return last >= today && g.status !== "cancelled" && g.status !== "completed";
+        return !g.dateTbd && last >= today && g.status !== "cancelled" && g.status !== "completed";
       }).length,
       openInquiries: gigs.filter(g => g.status === "inquiry").length,
       holds: gigs.filter(g => g.status === "hold").length,

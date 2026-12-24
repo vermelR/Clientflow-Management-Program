@@ -1,11 +1,12 @@
 /* DJ ClientFlow service worker — makes the app installable and lets it
    launch with no connection. Bump CACHE when the app files change. */
 
-const CACHE = "djclientflow-v14";
+const CACHE = "djclientflow-v15";
 const SHELL = [
   "./",
   "index.html",
   "styles.css",
+  "sync-merge.js",
   "app.js",
   "quote.html",
   "quote.js",
